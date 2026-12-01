@@ -1,7 +1,7 @@
 {
 	"name": "vite-plugin-surrealkit",
 	"version": "0.2.0",
-	"description": "Vite plugin to run SurrealKit schema sync during dev/build",
+	"description": "Vite plugin to run SurrealKit schema sync or type generation during dev/build",
 	"license": "Apache-2.0",
 	"type": "module",
 	"main": "./dist/index.cjs",
@@ -21,7 +21,7 @@
 	],
 	"sideEffects": false,
 	"engines": {
-		"node": "^20.19.0 || >=22.12.0"
+		"node": ">=22.21.1"
 	},
 	"scripts": {
 		"build": "tsup",
@@ -37,13 +37,19 @@
 		"surrealkit"
 	],
 	"peerDependencies": {
-		"vite": "^8.0.0"
+		"vite": "^8.0.0",
+		"effect-surrealkit": ">=0.1.0"
+	},
+	"peerDependenciesMeta": {
+		"effect-surrealkit": {
+			"optional": true
+		}
 	},
 	"dependencies": {
 		"picomatch": "^4.0.3"
 	},
 	"devDependencies": {
-		"@biomejs/biome": "^2.4.2",
+		"@biomejs/biome": "2.4.2",
 		"@types/node": "^24.3.0",
 		"@types/picomatch": "^4.0.2",
 		"tsup": "^8.2.4",

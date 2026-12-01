@@ -20,12 +20,26 @@ SurrealKit also includes a seeding system and a declarative testing framework fo
 | Cargo (from source)                                              | `cargo install surrealkit`                                          | Compiles locally. Works anywhere Rust does.               |
 | Prebuilt tarball                                                 | [GitHub Releases](https://github.com/surrealdb/surrealkit/releases) | Manual download. Each archive ships a matching `.sha256`. |
 | Docker                                                           | `docker pull ghcr.io/surrealdb/surrealkit:latest`                   | Multi-arch image on GHCR. Distroless base.                |
+| The `surreal` CLI                                                | `surreal install kit`                                               | Installs SurrealKit as `surreal kit`. See below.          |
 
 Prebuilt binaries are published for:
 
 - **Linux**: `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`
 - **macOS**: `aarch64-apple-darwin` (Apple Silicon), `x86_64-apple-darwin` (Intel)
 - **Windows**: `x86_64-pc-windows-msvc`
+
+### Through the `surreal` CLI
+
+SurrealKit is also the `kit` component of the [`surreal` CLI](https://github.com/surrealdb/cli),
+which installs and upgrades it with the database and the other components:
+
+```sh
+surreal install kit
+surreal kit sync
+```
+
+`surreal kit` is the same program as `surrealkit`; every command and flag below
+works in either form.
 
 ### Docker
 
@@ -101,6 +115,24 @@ surrealkit --host http://localhost:8000 --ns my_ns --db my_db --user root --pass
 | `--pass`       | Database password                                                      | `root`                  |
 | `--auth-level` | Authentication level: `root`, `namespace` / `ns`, `database` / `db`, or `none` | `root`                  |
 
+### Version and output for scripts
+
+Like every component of the `surreal` CLI:
+
+- `-v`, `--version` prints `<version> for <os> on <arch>`.
+- `-j`, `--json` (or `SURREAL_KIT_JSON=1`) keeps stdout for JSON alone. `typegen`
+  writes its schema document there and `test` its report; other commands write
+  nothing there, and their progress goes to stderr. `--version --json` prints
+  `{"arch", "os", "version"}`.
+- A failure prints `error: <message>` on stderr and exits 1, or 2 for a usage
+  error. Under `--json` it is one JSON object on stderr instead, with `kind`,
+  `message`, `hint`, `command` and `exit_code` among its keys.
+
+```sh
+surrealkit --json typegen > schema.json
+surrealkit --json test > report.json
+```
+
 ### Embedded databases
 
 SurrealKit can manage an in-process SurrealDB by pointing `--host` at an embedded endpoint. Authentication is skipped automatically (a fresh embedded datastore has no users):
@@ -115,7 +147,7 @@ Embedded schemes: `surrealkv://`, `rocksdb://`, `speedb://`, `mem://`, `file://`
 The **prebuilt CLI bundles only the in-memory engine** to stay light. For a CLI that can open on-disk engines, build with the matching feature:
 
 ```bash
-cargo install surrealkit --features kv-surrealkv   # or kv-rocksdb, or `embedded` for all
+cargo install surrealkit --features kv-surrealkv   # or `embedded` for both
 ```
 
 Embedded engines are single-process, so run the CLI while your application is stopped (it holds an exclusive lock on the datastore). For schema management inside your application at startup, use the [library](crates/surrealkit/README.md) instead, which needs no engine feature on SurrealKit itself.
@@ -355,9 +387,16 @@ types.
 
 ```bash
 surrealkit typegen                 # writes database/types/schema.json
-surrealkit typegen --stdout        # print instead
+surrealkit typegen --stdout        # print the JSON instead (TypeScript is still written)
 surrealkit typegen --out types.json
+surrealkit typegen --target staging
 ```
+
+Typegen reads one database: the `--target` you name, else the target marked
+`primary = true`, else the only declared target, else the ambient connection.
+With `--schema`, that target must accept the module (its `schemas` list).
+Unknown keys in `[typegen]` are an error, so a misspelt key cannot silently turn
+an output off.
 
 Configure the outputs in `surrealkit.toml`:
 
@@ -372,14 +411,53 @@ typescript = "src/types"
 filename = "schema.generated.ts"
 
 # Optional formatter run on the generated file. The path is appended as the
-# final argument. Failures are warnings, not errors.
+# final argument. Failures are warnings, not errors, unless `strict` is set.
 format = "biome check --write"
 
 # Where the JSON schema document goes (written as schema.json in that
 # directory). Setting this makes `surrealkit sync` write it too, and
 # `surrealkit typegen` writes it here instead of database/types.
 json = "src/types"
+
+# Fail instead of warning when an output cannot be produced exactly as
+# configured: a failing formatter, a kind typegen cannot parse, and in
+# `surrealkit sync`, any typegen failure after the schema was applied
+# (default: false).
+strict = true
+
+# Leave the `generatedAt` timestamp out of the JSON, so the same schema always
+# produces the same bytes (default: true).
+generated_at = false
+
+# Which schema document the JSON is: 1 (the default, unchanged) or 2, the
+# semantic interchange format described below. TypeScript output is the same
+# either way.
+schema_version = 2
 ```
+
+Generated files are written atomically (to a temporary sibling, then renamed),
+so a bundler or `tsc --watch` never reads half a file and a failure leaves the
+previous version in place. A file whose bytes would not change is not rewritten.
+The formatter runs on that temporary sibling, which has the same extension and
+directory as the real file, so it finds the project's own configuration.
+
+`surrealkit typegen --check` writes nothing and exits non-zero when any
+configured output is missing or differs from what would be generated, which
+suits a CI freshness check. It compares content: an unchanged schema passes even
+though `generatedAt` would be a new time. `--strict` and `--no-generated-at`
+turn on `strict` and `generated_at = false` for one run.
+
+Typegen understands every SurrealDB 3.x kind: primitives (including `regex` and
+`range`), `option`, `array` and `set` with their exact length, `record`, `table`,
+`file` and `geometry` with their name lists, tuples `[A, B]`, object literals
+`{ a: int }`, and literal strings, numbers, floats (`1.5f`), decimals (`10dec`),
+durations (`1d`) and booleans. Anything it cannot represent is reported as a
+diagnostic rather than typed `unknown` without a word: an unparseable kind is an
+error (it fails a `strict` run), a `COMPUTED` field without `TYPE` or an `INFO`
+category the document does not model (such as `DEFINE MODULE`) is a warning, and
+a field without `TYPE` (still `unknown` in `schema.json` and TypeScript) is an
+info logged with `--verbose`. The
+codes are those of [schema document v2](docs/typegen/schema-document-v2.md#14-diagnostics).
 
 `typescript` can also name the file itself, as in
 `typescript = "src/types/database.ts"` (any `.ts`, `.mts` or `.cts` path), in
@@ -420,6 +498,262 @@ table_defaults = "TableDefault" # default: $TableDefault
 Unknown keys under `[typegen]` are rejected, so a typo fails loudly instead of
 being ignored.
 
+### Schema document v2
+
+With `schema_version = 2` the JSON is [schema document v2](docs/typegen/schema-document-v2.md),
+the format code generators read instead of SurrealQL. It describes what the
+engine stored, clause by clause: kinds as trees, `DEFAULT`/`VALUE`/`COMPUTED`/
+`ASSERT` (with the recognisable assertions structured), `REFERENCE`, permissions,
+relation endpoints, record-id key kinds, indexes, events, functions and every
+other `DEFINE` family, plus a diagnostic for anything not understood. It carries
+no timestamp; `semanticDigest` is a SHA-256 over its semantic content, so the
+same schema gives the same digest on every machine, and `provenance` records the
+engine and adapter that read it.
+
+Database access definitions carry their optional `AUTHENTICATE` expression, so
+changing that policy changes the semantic digest. Older v2 documents without
+the property still decode with their existing digest; regenerate them to
+include any authentication expressions their schema declares.
+
+The document is read through `INFO … STRUCTURE`, by an adapter for each
+supported engine minor (SurrealDB 3.2.x, 3.3.x and 4.0.x). Any other minor is read from
+plain `INFO` instead, with the error diagnostic `structure-unsupported-engine`,
+so a `strict` run refuses it.
+
+### Compiling without a database
+
+`surrealkit compile` produces schema document v2 from the schema files alone. It
+applies the selected modules, in `depends_on` order and the way `sync` would, to
+a throwaway embedded in-memory engine, then reads that engine back:
+
+```bash
+surrealkit compile                       # writes [typegen] json (schema_version = 2), else database/types/schema.json
+surrealkit compile --check               # CI: fail when the committed outputs are stale
+surrealkit --schema billing compile      # billing and the modules it depends on
+surrealkit compile --allow-experimental surrealism
+```
+
+It needs no server and reads no connection settings (`SURREALDB_*`, `.env`,
+targets), so it runs in a build with no credentials and no network. Template
+variables come from `surrealkit.toml [variables]` and `--var` only; compile
+ignores `SURREALKIT_VAR_*` in the environment and `.env`, so a checkout compiles to the same
+bytes everywhere. The engine itself has no network access (`http::*` is refused)
+and no scripting. It is strict by default: an error diagnostic fails the command
+(`--lenient` logs it instead). A configured `[typegen] typescript` is written too, from the same
+engine, and what it cannot represent fails a strict compile as well. Because `sync` and `typegen`
+write `[typegen] json` in the configured version, compile writes that file only when the project
+sets `schema_version = 2` (otherwise use `--out` or `--stdout`). Accesses and users defined `ON
+NAMESPACE` or `ON ROOT` are not part of the document, and each is reported as a warning. Schemas that use `DEFINE MODULE` need the `surrealism` capability, from
+`--allow-experimental` or:
+
+```toml
+[typegen]
+experimental = ["surrealism"]
+```
+
+SurrealDB 4.0 gates nothing else: `DEFINE BUCKET` and `DEFINE CONFIG GRAPHQL` need no
+capability. `files` and `gql` are still accepted, change nothing and are recorded in
+`provenance.capabilities`.
+
+The compiled document equals what `surrealkit typegen` reads from a database
+synced from the same files on the same engine minor: SurrealKit's test suite
+checks it against a live SurrealDB 4.0.0 server. The embedded engine is
+always SurrealKit's own `surrealdb` version (4.0), so a project deploying to 3.3
+gets a document shaped by 4.0, and a nested field whose parent is not declared is
+refused, as 4.0 refuses it. Name the minor you deploy to and compile
+reports the error `compile-engine-mismatch` when it differs:
+
+```toml
+[typegen]
+engine = "3.3"
+```
+
+A module that defines the same entity twice gets the warning
+`definition-duplicate`, since raw SurrealQL and SurrealKit's `OVERWRITE` would
+deploy it differently. A `DEFINE PARAM` whose `VALUE` changes every time it is
+evaluated (`time::now()`, `rand::uuid()`) gets the error
+`param-value-nondeterministic`: its stored value would make every compile
+different.
+
+`surrealkit typegen --from <schema.json>` produces the configured outputs from a
+document on disk instead of a database. A v2 document is decoded strictly and
+its `semanticDigest` recomputed, so a hand-edited document is refused. The
+TypeScript interfaces are generated from v1 documents only.
+
+The machine-readable contract is the JSON Schema (draft 2020-12)
+[`crates/surrealkit/schema/schema-document-v2.schema.json`](crates/surrealkit/schema/schema-document-v2.schema.json),
+also exported as `surrealkit::typegen::SCHEMA_DOCUMENT_V2_JSON_SCHEMA`. Every
+document SurrealKit generates for its golden corpus is validated against it in
+the test suite.
+
+### External emitters
+
+Other generators plug in as external emitters: commands that read schema
+document v2 on stdin and print the files they generate.
+
+```toml
+[typegen.emit.effect]
+command = "effect-surrealkit --store app"
+out = "src/generated/surreal"
+```
+
+`typegen`, `typegen --from`, `compile` and `sync` (each `sync --watch` change
+included) run every configured emitter, then write its files into `out` with the
+same guarantees as SurrealKit's own outputs: nothing is written unless every
+output rendered, each file is replaced atomically and left alone when
+unchanged, files an emitter stops producing are removed, and `--check` reports
+missing, stale and extra files without writing. SurrealKit owns `out` and
+records what it wrote in `out/.surrealkit-emit.json`; it never overwrites a file
+it did not write. A failing emitter fails a strict run, `compile` (even with
+`--lenient`, which tolerates diagnostics only) and any `--check`; otherwise it is
+skipped with its files untouched. The protocol is specified in
+[docs/typegen/external-emitters.md](docs/typegen/external-emitters.md).
+
+An error diagnostic fails `compile` and every strict run. When one is expected and
+acceptable, acknowledge its code, with the reason, instead of turning strictness
+off; the diagnostic stays in the document, and emitters receive the list too
+(`SURREALKIT_EMIT_ACKNOWLEDGE`):
+
+```toml
+[typegen]
+acknowledge = { "param-value-nondeterministic" = "$started is informational only" }
+```
+
+### Effect schemas
+
+[`effect-surrealkit`](packages/effect-surrealkit) is the reference emitter: it
+turns schema document v2 into [Effect](https://effect.website) v4 schemas whose
+`Type` and `Encoded` match what the JavaScript SDK (`surrealdb` 2.x) returns
+and accepts, plus runtime codecs for every SurrealDB value.
+
+`effect-surrealkit` is not published to npm yet. Build it from this repository
+(`packages/effect-surrealkit`: `npm install && npm run build`) and depend on that
+directory, or on the package from a Git checkout (its `prepare` script builds it),
+with `effect` 4 (4.1.5 or later) and `surrealdb` 2 (2.2.2 or later) as peers,
+on Node 22.21.1 or later.
+
+```toml
+# surrealkit.toml
+[typegen.emit.effect]
+command = "effect-surrealkit --store app"   # store: the brand of this schema's record ids
+out = "src/generated/surreal"
+```
+
+`surrealkit compile` (or `typegen`, or a `sync` that changed something) then
+writes, per table, a select schema for a stored row and one input schema per write
+operation — `PersonCreate`, `PersonMerge`, `PersonContent` — derived from the
+field-presence matrix of the contract, so a `READONLY` or `COMPUTED` field in a
+merge, a missing required field on create, a record id of the wrong table, a
+relation endpoint of the wrong table or a wrong function argument tuple are
+compile-time errors. Record ids are branded per store, relations get endpoint
+descriptors, `record<a | b>` a tagged representation, functions their argument
+tuples, and `manifest.ts` the `semanticDigest` the modules came from.
+Integers are safe JavaScript numbers by default and fail loudly beyond ±(2^53 − 1);
+`--int bigint` switches to exact int64. See the
+[package README](packages/effect-surrealkit/README.md) and the
+[example project](examples/effect-typegen).
+
+To test generated code against a real database, let `surrealkit test` prepare
+one: `surrealkit test --exec "<your test command>"` syncs the schema into a
+disposable database, hands the command its coordinates, a token scoped to that
+database and the schema digest, and removes the database afterwards (see
+[Running your own tests against the suite database](#running-your-own-tests-against-the-suite-database)).
+effect-surrealkit's own round-trip properties run that way.
+
+## MCP Server
+
+`surrealkit mcp` serves every SurrealKit capability to an AI coding agent over the
+[Model Context Protocol](https://modelcontextprotocol.io), on stdio. Instead of
+shelling out and parsing human output, an agent gets typed tools, structured
+results, and the project's own files as MCP resources.
+
+Point your editor at the binary. The server operates on the project it is started
+in, so `cwd` matters:
+
+```json
+{
+    "mcpServers": {
+        "surrealkit": {
+            "command": "surrealkit",
+            "args": ["mcp"],
+            "cwd": "/path/to/your/project"
+        }
+    }
+}
+```
+
+That file is `.mcp.json` for Claude Code, `claude_desktop_config.json` for Claude
+Desktop, and `.cursor/mcp.json` for Cursor. If you installed through the `surreal`
+CLI, use `"command": "surreal"` with `"args": ["kit", "mcp"]`. Prebuilt binaries
+and the Docker image ship with the server enabled; from source, build with
+`--features mcp`.
+
+Connection details come from the server's own environment and flags: the same
+`SURREALDB_*` variables, `.env` file and `--host`/`--ns`/`--db` flags the CLI uses.
+Flags passed to the server become its defaults, and each tool call acts on exactly
+one database, named by `target` when a project declares more than one:
+
+```bash
+surrealkit --ns my_ns --db my_db mcp
+```
+
+### What it exposes
+
+21 tools, one per capability: `project_info`, `setup`, `sync`, `seed`, `apply`,
+`typegen`, `test`, `init`, `compat_status`, `compat_raise`, and the rollout family
+(`rollout_baseline`, `rollout_plan`, `rollout_lint`, `rollout_start`,
+`rollout_complete`, `rollout_rollback`, `rollout_repair`, `rollout_status`,
+`rollout_up`, `rollout_freeze`, `rollout_discard`). `rollout_up` is the deploy path for a
+database that is several rollouts behind, as `surrealkit rollout up` is.
+
+Resources under `surrealkit://` cover the project config, schema and seed files,
+rollout manifests and test suites, so an agent can read the project without
+guessing at paths.
+
+Prompts cover the workflows that need judgement rather than an API call:
+`author_rollout`, `diagnose_rollout`, `review_sync` and `write_test_suite`.
+
+### Safety
+
+Tools that can destroy data (`sync` when it would prune, `apply`, `seed --force`,
+`compat_raise`, `rollout_up`, `rollout_complete`, `rollout_rollback`,
+`rollout_baseline` and `rollout_discard`) refuse to run until they are called again with `confirm: true`.
+The refusal names the destination and what would be removed, so the agent has
+something concrete to show you.
+
+Be clear about what that gate is, though: `confirm` is a field the caller fills
+in, so it is not an authorization boundary. It exists to make the blast radius
+impossible to miss and to give your editor's approval prompt something to render.
+The real boundaries are that prompt, the transport (stdio means the server runs as
+you, launched by your editor, with no network surface), and the permissions of the
+database user it signs in as.
+
+Three further guarantees are enforced by tests rather than convention:
+
+- Credentials are never tool inputs. Databases are addressed by target name from
+  `[target.<name>]`, so the reachable set is enumerated in source control and each
+  password comes from the server's environment via `pass_env`. No tool can set a
+  host, a namespace or a password. That is what keeps a destructive confirmation
+  meaningful, since the target cannot be swapped after you approve it.
+- Paths cannot escape the project. `apply`, the rollout selectors and every
+  resource URI are resolved against the project root and canonicalised, so a
+  symlink pointing outside is refused too. A rollout manifest's own `id` must be a
+  plain name as well, since it names the directory `rollout_discard` deletes.
+- Secrets are redacted from resources. Test suites are served with their inline
+  `password`/`token` actor fields blanked, and `.env` is not reachable at all.
+
+### Limitations
+
+`sync --watch` is not exposed: a watch loop never returns, so it cannot be a tool
+call. Run it in a terminal. `init --from <git-url>` is CLI-only, because fetching
+an arbitrary git URL should be something you typed rather than something a model
+chose.
+
+A streamable-HTTP transport is deliberately not shipped yet. In MCP's stateless
+HTTP mode there is no handshake requirement, so an unauthenticated port would let
+a single POST invoke `apply`, which runs arbitrary SurrealQL, against whatever
+the server can reach. It will land once its authentication story is designed.
+
 ## Vite Plugin
 
 [`vite-plugin-surrealkit`](packages/vite-plugin-surrealkit) runs `surrealkit sync`
@@ -442,6 +776,10 @@ export default defineConfig({
     ],
 });
 ```
+
+With `mode: 'generate'` it runs `surrealkit compile` instead, never `sync`: generated
+modules (for example the Effect schemas above) are rebuilt as you edit `.surql`
+files, without a database.
 
 Requires Vite 8. See the
 [plugin README](packages/vite-plugin-surrealkit/README.md) for all options.
@@ -657,8 +995,8 @@ so a changed definition is applied. Everything else in the statement, comments
 and regex literals included, reaches the server exactly as written.
 
 `DEFINE SEQUENCE` is the exception, because a sequence's definition carries its
-counter: `OVERWRITE` puts it back to `START` (immediately on SurrealDB 3.3, after
-a restart on 3.2), and the ids it hands out next collide with existing records.
+counter: `OVERWRITE` puts it back to `START`, and the ids it hands out next
+collide with existing records.
 A plain `DEFINE SEQUENCE` is applied as `IF NOT EXISTS`, and an explicit
 `IF NOT EXISTS` is kept. A changed definition therefore does not reach a database
 where the sequence exists, and sync says so. An explicit `OVERWRITE` is applied as
@@ -668,13 +1006,152 @@ rollout `run_sql` step or by hand.
 A record `DEFINE ACCESS` with no `WITH JWT ... KEY` gets a new random signing key
 every time it is overwritten, which signs every user out. SurrealKit warns when it
 applies one. Give it a stable key, for example
-`WITH JWT ALGORITHM HS512 KEY ${JWT_SECRET}`.
+`WITH JWT ALGORITHM HS512 KEY ${JWT_SECRET}` with `JWT_SECRET` set in `.env`
+(see [Template Variables](#template-variables)).
 
 A file SurrealKit cannot read (an unterminated string, an unmatched bracket, a
 `DEFINE` that starts inside another statement) stops sync or plan with the file,
 line and column, before anything is applied or pruned.
 
 `surrealkit sync` is the local/dev reconciliation path. `surrealkit rollout ...` is the shared/prod migration path.
+
+### Migrating existing records
+
+SurrealKit needs SurrealDB 4.0 or later. On 4.0, a field definition can say what
+the records a table already holds become:
+
+```surql
+DEFINE FIELD stock ON product TYPE int
+    MIGRATE EXISTING ROWS AS stock_to_int USING <int> $value FALLBACK 0;
+```
+
+A database a 4.0 datastore creates is at compatibility level 4. There, a
+`SCHEMAFULL` table that holds records refuses a field change they might not fit
+unless the definition has this clause, and sync or `rollout start` reports the
+refusal with the clause to add. Changing a field to a type that accepts every
+value it held, such as `int` to `int | string`, needs no clause.
+
+Keep the clause in the schema file. Each name runs once per table:
+
+- Sync and rollouts check which names each table has run, and apply a statement
+  whose name has run without its clause, so later changes to the field still
+  land.
+- A name reused for a different transform is refused. Give each transform a name
+  of its own.
+- `USING` reads only `$value`, the field's own value, so a rename needs an
+  `UPDATE` that copies the values, which `rollout plan` proposes (see below).
+- A field an index reads cannot be migrated while the index exists. SurrealKit
+  removes such indexes, applies the file and defines them again. Define an index
+  after the field it reads.
+- `ALTER TABLE t MIGRATE EXISTING ROWS AS n REMOVE UNDECLARED FIELDS` may sit in a
+  schema file, to clear the fields a table no longer declares.
+
+In a rollout, a migrated field is planned without `--allow-modified`. Its
+rollback is a reverse migration that you write: `rollout plan` adds a
+`revert_migration` step with an empty `using` (and `fallback`), and `rollout
+lint` and `rollout start` refuse the manifest until it is filled in with an
+expression SurrealDB accepts. If the server refuses it when the rollback runs,
+fix the step and run `rollout rollback` again. Delete the step instead to make
+the rollout irreversible. A rollout started again after a rollback runs its
+migration again under a new name, since SurrealDB runs each name once. The complete phase starts with an
+`await_migrations` step, which waits for SurrealDB to finish rewriting and
+checking the migrated tables.
+
+A migration converts each record from the moment it commits, so code still
+reading the old shape sees the new values at once. For a change without
+downtime, add a new field, backfill it, and remove the old one in a later
+rollout.
+
+At level 4, `REMOVE FIELD` on a `SCHEMAFULL` table also clears the values the
+field held. Sync's prune and a rollout's contract phase say so for each field
+they remove.
+
+#### Renaming a field
+
+SurrealDB has no statement that renames a field or carries its values to a new
+name, so a rename is a new field, a copy, and the removal of the old field.
+When a plan removes one field and adds another on the same `SCHEMAFULL` table,
+and the two are defined the same apart from the name, `rollout plan` proposes
+the rename:
+
+```toml
+[[renames]]
+kind = "field"
+scope = "person"
+from = "email"
+to = "mail"
+step = "copy_person_email_to_mail"
+confirmed = false
+
+[[steps]]
+id = "copy_person_email_to_mail"
+phase = "start"
+kind = "run_sql"
+sql = "UPDATE person SET mail = email WHERE email != NONE;"
+```
+
+The copy runs in the start phase, after the new field is defined. The old field
+is removed in the complete phase, so between the two both fields hold the
+values. `rollout lint`, `rollout start` and `rollout up` refuse the manifest
+until you have checked the copy and set `confirmed = true`. They also refuse
+an entry whose copy step is gone: without it the rollout would add the new
+field empty and remove the old one with its values.
+
+If it is not a rename, do not edit the manifest. Run `surrealkit rollout
+discard <id>`, which deletes it and puts the snapshots back, and plan the
+addition and the removal in separate rollouts.
+
+- Only a `SCHEMAFULL` table gets a proposal, and only when the rollout leaves
+  its `DEFINE TABLE` as it was. On a schemaless table `plan` proposes nothing
+  and warns, naming the pair: a schemaless table can already hold values under
+  the new name, which the copy would overwrite, and removing a field there
+  does not clear its values, so a rollback would leave the copies behind.
+  Neither can be undone without guessing which values were there first, so
+  plan such a rename by hand. `rollout lint`, `rollout start` and `rollout up`
+  hold a `[[renames]]` entry written by hand to the same rule: they refuse one
+  whose table the rollout's schema files do not define as `SCHEMAFULL`, and
+  `start` and `up` also refuse one whose table the database does not define
+  as `SCHEMAFULL` yet.
+- `rollout start` and `rollout up` refuse a rollout with a confirmed rename on
+  a database below compatibility level 4, before anything runs. There
+  `REMOVE FIELD` leaves a field's values too, so a rollback could not undo the
+  copy, and a value a record already held under the new name would be lost.
+  Raise the database with `surrealkit compat raise --yes --wait` (see below)
+  and start the rollout again. These checks guard the copy, so they apply only
+  while the start phase still has to run: a rollout already ready to complete
+  (or completing) is judged by its state, as any other is, and `complete` and
+  `up --complete` finish it.
+- An entry with no `step` that is not confirmed is a legacy hint, as releases
+  before rename proposals wrote one in the then-reserved `renames`. Nothing
+  runs it, as before: `lint`, `start` and `up` accept the rollout and warn
+  that the hint is ignored, and the rollout keeps its checksum. An entry with
+  `confirmed = true` and no `step` is refused.
+- Whitespace and comments do not count, and neither does a `MIGRATE EXISTING
+  ROWS` clause on the new field, which level 4 needs when the table holds
+  records and the field's `TYPE` does not accept `NONE`.
+- Only top-level fields pair. A nested field moves with its parent.
+- A field with `READONLY` gets no proposal, because SurrealDB refuses the
+  copy. Neither does one with `VALUE`, which the `UPDATE` would evaluate again,
+  or `COMPUTED`, which stores nothing.
+- When the fields could pair in more than one way, `plan` proposes none of them
+  and names the candidates.
+- Without a proposal, `plan` refuses an add and a remove on one table as
+  before. Rename one field per rollout, or write the manifest by hand.
+- The copy is an `UPDATE`, so it fires `UPDATE` events, and it evaluates the
+  `VALUE` clause of every field on each record it touches, an `updated_at`
+  for example.
+- A record the old application writes after `start` keeps that write only in
+  the old field, which `complete` removes. Stop those writes during the
+  rollout, or add your own copy for them before completing.
+
+The `rollout_plan` MCP tool lists the proposals in its result as `renames`.
+
+A database a 3.x datastore created stays at level 3 after the upgrade to 4.0.
+`surrealkit compat status` shows the level and what SurrealDB is doing to each
+table. `surrealkit compat raise --yes --wait` raises the database to level 4,
+waits for SurrealDB to check every `SCHEMAFULL` table, and names the schema file
+and clause to fix for each field whose records do not fit. Raise the level only
+once every node runs 4.0.
 
 ### Recovering a stuck rollout
 
@@ -739,6 +1216,7 @@ Values are resolved in this order (highest wins):
 | ------------------------------------------- | --------------------------------------------------- |
 | `--var KEY=VALUE` CLI flag                  | `surrealkit sync --var schema_prefix=acme`          |
 | `SURREALKIT_VAR_<KEY>` environment variable | `SURREALKIT_VAR_SCHEMA_PREFIX=acme surrealkit sync` |
+| `KEY` in `.env` / `.env.local`              | `SCHEMA_PREFIX=acme` in `.env`                      |
 | `[variables]` section in `surrealkit.toml`  | _(see below)_                                       |
 
 Variable names are case-insensitive: `${FOO}`, `${foo}`, and `${Foo}` all match key `FOO`.
@@ -774,6 +1252,28 @@ export SURREALKIT_VAR_TALENT_USERNAME=talent_rw
 surrealkit sync
 ```
 
+### `.env` File
+
+A variable is also read, under its own name, from the `.env` file SurrealKit already loads
+for its connection settings (`.env.local` instead, when it exists in the working directory):
+
+```sh
+# .env
+SURREALDB_HOST=http://localhost:8000
+JWT_SECRET=change_me
+```
+
+```sql
+DEFINE ACCESS account ON DATABASE TYPE RECORD
+    ...
+    WITH JWT ALGORITHM HS512 KEY '${JWT_SECRET}';
+```
+
+Keys match case-insensitively, like every other source, and an empty value (`JWT_SECRET=`)
+counts as unset. Only the file is read: a plain `JWT_SECRET` exported in your shell is not a
+source, so use `SURREALKIT_VAR_JWT_SECRET` or `--var` for that. `surrealkit compile` does not
+read `.env` (see [Compiling without a database](#compiling-without-a-database)).
+
 ### Escape Sequence
 
 To emit a literal `${...}` (no substitution), double the dollar sign:
@@ -795,13 +1295,13 @@ An undefined variable is always a hard error. Surrealkit will not silently skip 
 
 ```
 error: template variable 'SCHEMA_PREFIX' is not defined
-       (set via --var SCHEMA_PREFIX=VALUE, SURREALKIT_VAR_SCHEMA_PREFIX env var, or surrealkit.toml [variables])
+       (set via --var SCHEMA_PREFIX=VALUE, SURREALKIT_VAR_SCHEMA_PREFIX env var, SCHEMA_PREFIX in .env / .env.local, or surrealkit.toml [variables])
 ```
 
 ### Known Limitations
 
 - **Hash-based re-sync**: `surrealkit sync` tracks schema files by content hash. Changing a variable value does not change the file hash, so sync will not re-apply the file. Touch the file or remove its tracking entry to force re-application.
-- **Watch mode**: variables are resolved once at startup. Edits to `surrealkit.toml` during `--watch` require a restart.
+- **Watch mode**: variables are resolved once at startup. Edits to `surrealkit.toml` or `.env` during `--watch` require a restart.
 - **Catalog snapshots**: entity names containing `${VAR}` tokens appear literally in `catalog_snapshot.json` and are not substituted. This affects drift detection for template-named tables; prefer fixed entity names in production schemas.
 - **String literals**: substitution is textual, so `${VAR}` inside a SurrealQL string literal is also replaced.
 
@@ -871,7 +1371,50 @@ See [examples/rollout-testing](examples/rollout-testing).
 - `--base-url <url>`
 - `--timeout-ms <ms>`
 - `--keep-db`
-- `--schema-from <sync|rollouts|both>`
+- `--schema-from <sync|rollouts|both>` (wins over `schema_from` in a suite and in `[defaults]`)
+- `--exec <cmd>` (see below)
+- `--exec-root-token` (pass the server-wide root token to `--exec` too)
+
+### Running your own tests against the suite database
+
+`--exec <cmd>` runs a command against each suite's prepared database — set up,
+synced (or replayed) and seeded, after the suite's own cases — and before it is
+removed. Test code in any language can then run against exactly the schema
+SurrealKit prepared, with no credentials of its own:
+
+```bash
+surrealkit test --exec "npm run test:db"
+```
+
+The command is split on whitespace, with no quoting, so no argument can contain
+a space: put such a command in a script. It runs from the current directory, with
+the runner's stdin, stdout and stderr. On Windows the program is started
+directly, so an npm shim (`name.cmd`) must be named with its extension. It gets the
+parent environment without SurrealKit's credentials (`SURREALDB_USER` and
+`SURREALDB_PASSWORD`, and their `DATABASE_*` forms), and:
+
+| Variable | Value |
+| --- | --- |
+| `SURREALKIT_EXEC_ENDPOINT` | the server, as configured (`ws://127.0.0.1:8000`) |
+| `SURREALKIT_EXEC_NAMESPACE`, `SURREALKIT_EXEC_DATABASE` | the suite's disposable database |
+| `SURREALKIT_EXEC_TOKEN` | a token for `__surrealkit_exec`, a user SurrealKit defines as owner of that database only (valid for an hour) |
+| `SURREALKIT_EXEC_TOKEN_<ACTOR>` | an access token per actor of the suite (name upper-cased, other characters as `_`); the root actor's only with `--exec-root-token` |
+| `SURREALKIT_EXEC_ACTORS` | the names of those actors, comma-separated |
+| `SURREALKIT_EXEC_SCHEMA_DIGEST` | the `semanticDigest` of the database's [schema document v2](docs/typegen/schema-document-v2.md), equal to what `surrealkit compile` reports for the same files |
+| `SURREALKIT_EXEC_SUITE`, `SURREALKIT_EXEC_SCHEMA_FROM` | the suite name; `sync` or `rollouts` |
+| `SURREALKIT_EXEC_API_URL` | the suite's `/api/<ns>/<db>` base, when `--base-url` is set |
+
+The root actor's token (`SURREALKIT_EXEC_TOKEN_ROOT`) is valid for the whole
+server for its lifetime, not just the suite database, so it is passed only with
+`--exec-root-token`; prefer `SURREALKIT_EXEC_TOKEN`, especially against a shared
+server. The `__surrealkit_exec` user is defined after the schema digest is taken
+and goes away with the database.
+
+Its exit status is reported as one more case (`exec: <cmd>`). Without suite files,
+one implicit suite named `exec` runs it; a suite with no cases of its own still
+runs it. Teardown is unconditional: the database is removed (unless `--keep-db`)
+whether preparation, a case or the command failed, and Ctrl-C stops the command
+first, then removes the databases before exiting.
 
 ### Global Config
 
@@ -1069,4 +1612,5 @@ Generate machine-readable output:
 surrealkit test --json-out database/tests/report.json
 ```
 
-The command exits non-zero if any case fails.
+The command exits non-zero if any case fails. `surrealkit --json test` writes
+the same report to stdout instead of the summary.

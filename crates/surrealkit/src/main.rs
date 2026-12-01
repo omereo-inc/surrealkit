@@ -3,101 +3,153 @@
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::builder::BoolishValueParser;
+use clap::{ArgAction, CommandFactory, FromArgMatches, Parser, Subcommand};
 use rust_dotenv::dotenv::DotEnv;
 use surrealkit::config::{DbCfg, DbOverrides, connect};
 use surrealkit::core::exec_surql;
-use surrealkit::module::Module;
-use surrealkit::project::{ProjectConfig, Target};
+use surrealkit::progress::CaptureLogger;
+use surrealkit::project::ProjectConfig;
 use surrealkit::rollout::{self, RolloutExecutionOpts, RolloutPlanOpts, RolloutUpOpts};
+use surrealkit::selection::{Selection, select_modules};
 use surrealkit::setup::force_setup;
 use surrealkit::sync::{self, SyncOpts};
-use surrealkit::tester::{TestOpts, run_test};
+use surrealkit::templates::{self, InitOpts};
+use surrealkit::tester::{ReportFormat, TestOpts, run_test_to};
 use surrealkit::typegen::{TypegenOpts, run_typegen};
-use surrealkit::variables::{TemplateVars, build_vars, parse_var_flag};
+use surrealkit::variables::{TemplateVars, build_project_vars, build_vars, parse_var_flag};
 
-use crate::templates::InitOpts;
+use crate::output::Envelope;
 
-// `init` templates are a CLI-only concern, so the module lives in the binary
-// rather than the public library surface.
-mod templates;
+// `--version`, `--json` and the JSON error envelope.
+mod output;
 
+/// One line for `--help`, and the same line `surreal list` shows for `kit`.
+const ABOUT: &str = "Schema migrations, seed data, typegen and tests";
+
+const SELECTION: &str = "Selection";
+const CONNECTION: &str = "Connection";
+const PROJECT: &str = "Project";
+const OUTPUT: &str = "Output";
+
+/// The `surrealkit` executable, which the `surreal` launcher installs as
+/// `surreal-kit` and runs as `surreal kit`.
+///
+/// No `name`: help and usage name the executable as it was started (or as the
+/// launcher says it was typed, see [`output::INVOKED_AS_VAR`]), so they read
+/// `surrealkit`, `surreal-kit` or `surreal kit` to whoever typed that.
 #[derive(Parser, Debug)]
-#[command(version, about = "SurrealKit CLI")]
+#[command(about = ABOUT, long_about = None)]
+#[command(version = output::VERSION, disable_version_flag = true)]
+#[command(arg_required_else_help = true)]
 pub struct Cli {
-	/// Increase output
-	#[arg(short, long, global = true)]
-	verbose: bool,
+	/// `-v`, `--version`, and clap's older `-V`, unlisted. clap stops parsing
+	/// here, so a `--json` after it is read off the raw arguments, in
+	/// [`parse_failure`].
+	#[arg(
+		short = 'v',
+		long = "version",
+		short_alias = 'V',
+		action = ArgAction::Version,
+		help = output::VERSION_HELP
+	)]
+	version: Option<bool>,
 
-	/// Schema module to operate on. Modules are tracked independently: a module
-	/// only ever prunes its own database objects. Files live in
+	/// Schema module to operate on (repeatable).
+	///
+	/// Modules are tracked independently: a module only ever prunes its own
+	/// database objects. Files live in
 	/// `<folder>/modules/<name>/schema`. Omit for the default module
 	/// (`<folder>/schema`), which is the pre-1.0 layout.
-	#[arg(short = 's', long, global = true, value_name = "NAME")]
+	#[arg(short = 's', long, global = true, value_name = "NAME", help_heading = SELECTION)]
 	schema: Vec<String>,
 
-	/// Database target to operate on, from `[target.<name>]` in surrealkit.toml.
-	/// Repeatable. Omit for the ambient connection (--host/--ns/--db and env).
-	#[arg(short = 't', long, global = true, value_name = "NAME")]
+	/// Database target to operate on (repeatable).
+	///
+	/// A `[target.<name>]` from surrealkit.toml. Omit for the ambient connection
+	/// (--host/--ns/--db and env).
+	#[arg(short = 't', long, global = true, value_name = "NAME", help_heading = SELECTION)]
 	target: Vec<String>,
 
 	/// Every declared schema module against every declared database target.
-	#[arg(long, global = true)]
+	#[arg(long, global = true, help_heading = SELECTION)]
 	all: bool,
 
 	/// Continue to the next target after one fails, instead of stopping.
-	#[arg(long, global = true)]
+	#[arg(long, global = true, help_heading = SELECTION)]
 	keep_going: bool,
 
 	/// Don't pull in the `depends_on` modules of the ones selected with --schema.
-	#[arg(long, global = true)]
+	#[arg(long, global = true, help_heading = SELECTION)]
 	no_deps: bool,
 
 	/// Database host URL
-	#[arg(long, global = true)]
+	#[arg(long, global = true, help_heading = CONNECTION)]
 	host: Option<String>,
 
 	/// Database name
-	#[arg(long, global = true)]
+	#[arg(long, global = true, help_heading = CONNECTION)]
 	db: Option<String>,
 
 	/// Database namespace
-	#[arg(long, global = true)]
+	#[arg(long, global = true, help_heading = CONNECTION)]
 	ns: Option<String>,
 
 	/// Database user
-	#[arg(long, global = true)]
+	#[arg(long, global = true, help_heading = CONNECTION)]
 	user: Option<String>,
 
 	/// Database password
-	#[arg(long, global = true)]
+	#[arg(long, global = true, help_heading = CONNECTION)]
 	pass: Option<String>,
 
 	/// Authentication level: root (default), namespace/ns, or database/db
-	#[arg(long, global = true)]
+	#[arg(long, global = true, help_heading = CONNECTION)]
 	auth_level: Option<String>,
 
-	/// Root folder for the database directory (default: `./database`).
-	#[arg(long, global = true)]
-	folder: Option<String>,
-
-	/// Seconds to wait for the database connection and sign-in (default: 30).
+	/// Seconds to wait for the connection and sign-in (default: 30).
+	///
 	/// `0` waits indefinitely, which was the behaviour through 1.0.0-beta.1.
-	#[arg(long, global = true, value_name = "SECS")]
+	#[arg(long, global = true, value_name = "SECS", help_heading = CONNECTION)]
 	connect_timeout_secs: Option<u64>,
 
-	/// Seconds to wait for a single rollout step's SQL. Unset waits
-	/// indefinitely, because a legitimate index build can take hours.
-	#[arg(long, global = true, value_name = "SECS")]
+	/// Seconds to wait for a single rollout step's SQL.
+	///
+	/// Unset waits indefinitely, because a legitimate index build can take
+	/// hours.
+	#[arg(long, global = true, value_name = "SECS", help_heading = CONNECTION)]
 	query_timeout_secs: Option<u64>,
 
+	/// Root folder for the database directory (default: `./database`).
+	#[arg(long, global = true, help_heading = PROJECT)]
+	folder: Option<String>,
+
 	/// Set a template variable (repeatable): --var KEY=VALUE
-	#[arg(long = "var", global = true, value_name = "KEY=VALUE")]
+	#[arg(long = "var", global = true, value_name = "KEY=VALUE", help_heading = PROJECT)]
 	var: Vec<String>,
+
+	/// Emit machine-readable JSON on stdout.
+	#[arg(
+		short = 'j',
+		long,
+		global = true,
+		env = output::JSON_VAR,
+		hide_env_values = true,
+		value_parser = BoolishValueParser::new(),
+		action = ArgAction::SetTrue,
+		help = output::JSON_HELP,
+		help_heading = OUTPUT
+	)]
+	json: bool,
+
+	/// Show debug output as well as progress.
+	#[arg(long, global = true, help_heading = OUTPUT)]
+	verbose: bool,
 
 	#[command(subcommand)]
 	command: Commands,
@@ -127,67 +179,109 @@ enum Commands {
 		#[arg(long)]
 		force: bool,
 	},
+	/// Redefine the metadata tables SurrealKit keeps its state in.
 	Setup,
+	/// Apply the schema folder to the database, removing what was deleted.
 	Sync {
+		/// Keep running, and sync again whenever a schema file changes.
 		#[arg(long)]
 		watch: bool,
-		#[arg(long, default_value_t = 1000)]
+		/// With --watch, how often to check for changes, in milliseconds.
+		#[arg(long, value_name = "MS", default_value_t = 1000)]
 		debounce_ms: u64,
+		/// Report what would change, and change nothing.
 		#[arg(long)]
 		dry_run: bool,
+		/// With --watch, stop at the first sync that fails.
 		#[arg(long, default_value_t = true)]
 		fail_fast: bool,
+		/// Leave objects whose schema files were deleted in the database.
 		#[arg(long)]
 		no_prune: bool,
+		/// Allow removing deleted objects from a shared database.
 		#[arg(long)]
 		allow_shared_prune: bool,
-		/// Allow filesystem sync to connect with no schema files. Required before
-		/// an intentional prune of every managed entity.
+		/// Allow a sync with no schema files.
+		///
+		/// Required before an intentional prune of every managed entity.
 		#[arg(long)]
 		allow_empty_prune: bool,
-		/// Allow non-DEFINE statements in schema files (e.g. INSERT, UPDATE, CREATE).
-		/// Disables catalog entity tracking; only file-level hashes are tracked.
+		/// Allow statements other than DEFINE in schema files.
+		///
+		/// INSERT, UPDATE, CREATE and the like. Disables catalog entity tracking;
+		/// only file-level hashes are tracked.
 		#[arg(long)]
 		allow_all_statements: bool,
 	},
+	/// Plan, run and roll back reviewed schema migrations.
+	#[command(arg_required_else_help = true)]
 	Rollout {
 		#[command(subcommand)]
 		command: RolloutCommands,
 	},
-	/// Run seed files. Each file runs only on first boot or when its content
-	/// changes (tracked in the `__seed` table). Use `--force` to re-run all.
+	/// Run the seed files that are new or changed.
+	///
+	/// Each file runs only on first boot or when its content changes (tracked
+	/// in the `__seed` table). Use `--force` to re-run all.
 	Seed {
 		/// Re-run every seed file, ignoring the `__seed` tracking table.
 		#[arg(long)]
 		force: bool,
 	},
+	/// Show the rollouts recorded in the database, and what is still pending.
 	Status,
+	/// Show or raise the database's compatibility level (SurrealDB 4.0).
+	///
+	/// At level 4 a SCHEMAFULL table with records refuses a field change they
+	/// might not fit unless the DEFINE FIELD has MIGRATE EXISTING ROWS, and
+	/// REMOVE FIELD clears the field's values. A database a 3.x datastore created
+	/// stays at level 3 until it is raised.
+	#[command(arg_required_else_help = true)]
+	Compat {
+		#[command(subcommand)]
+		command: CompatCommands,
+	},
+	/// Run one SurrealQL file against the database, with template variables.
 	Apply {
+		/// The `.surql` file to run.
 		path: PathBuf,
 	},
+	/// Run the test suites, each against a database of its own.
 	Test {
-		#[arg(long)]
+		/// Only the suites whose name matches this glob.
+		#[arg(long, value_name = "GLOB")]
 		suite: Option<String>,
-		#[arg(long)]
+		/// Only the cases whose name matches this glob.
+		#[arg(long, value_name = "GLOB")]
 		case: Option<String>,
+		/// Only the suites and cases with this tag (repeatable).
 		#[arg(long)]
 		tag: Vec<String>,
+		/// Stop at the first failing case.
 		#[arg(long)]
 		fail_fast: bool,
-		#[arg(long, default_value_t = 1)]
+		/// How many suites to run at once.
+		#[arg(long, value_name = "N", default_value_t = 1)]
 		parallel: usize,
-		#[arg(long)]
+		/// Also write the report as JSON to this file.
+		#[arg(long, value_name = "PATH")]
 		json_out: Option<PathBuf>,
+		/// Skip `setup` on each suite's database.
 		#[arg(long)]
 		no_setup: bool,
+		/// Skip `sync` on each suite's database.
 		#[arg(long)]
 		no_sync: bool,
+		/// Skip `seed` on each suite's database.
 		#[arg(long)]
 		no_seed: bool,
-		#[arg(long)]
+		/// The HTTP endpoint API cases call (default: `[defaults] base_url`).
+		#[arg(long, value_name = "URL")]
 		base_url: Option<String>,
-		#[arg(long)]
+		/// How long a single request may take, in milliseconds.
+		#[arg(long, value_name = "MS")]
 		timeout_ms: Option<u64>,
+		/// Keep each suite's database afterwards, for inspection.
 		#[arg(long)]
 		keep_db: bool,
 		/// How each suite's database gets its schema: `sync` from the schema
@@ -195,14 +289,34 @@ enum Commands {
 		/// `both`, running every suite once on each.
 		#[arg(long, value_enum, value_name = "SOURCE")]
 		schema_from: Option<surrealkit::tester::SchemaSource>,
+		/// Run a command against each suite's prepared database, after its cases and before
+		/// the database is removed. The command is split on whitespace, with no quoting, so
+		/// no argument can contain a space (wrap such a command in a script). It gets the
+		/// endpoint, namespace, database, a token scoped to that database, the actor tokens
+		/// and the schema digest as `SURREALKIT_EXEC_*` variables; its exit status is a case.
+		/// Without suite files, one implicit suite `exec` runs.
+		#[arg(long, value_name = "CMD")]
+		exec: Option<String>,
+		/// Also pass the root actor's token to `--exec` as `SURREALKIT_EXEC_TOKEN_ROOT`. It is
+		/// valid for the whole server, not just the suite database.
+		#[arg(long, requires = "exec")]
+		exec_root_token: bool,
 	},
+	/// Serve SurrealKit's capabilities to an AI agent over the Model Context
+	/// Protocol, on stdio. The MCP host launches this; you rarely run it by hand.
+	#[cfg(feature = "mcp")]
+	Mcp,
 	/// Introspect the database and generate a typed schema document (JSON).
+	///
+	/// Reads one database: `--target`, else the `primary` target, else the only
+	/// declared target, else the ambient connection.
 	Typegen {
 		/// Output path (default: `[typegen] json`, else
 		/// `{folder}/types/schema.json`).
 		#[arg(long)]
 		out: Option<PathBuf>,
-		/// Print the JSON to stdout instead of writing a file.
+		/// Print the JSON to stdout instead of writing the JSON file. Configured
+		/// TypeScript output is still written.
 		#[arg(long)]
 		stdout: bool,
 		/// Emit compact (single-line) JSON instead of pretty-printed.
@@ -213,6 +327,53 @@ enum Commands {
 		/// filename`) in.
 		#[arg(long, value_name = "PATH")]
 		typescript: Option<PathBuf>,
+		/// Write nothing; exit non-zero when any generated file is missing or
+		/// differs from what would be generated.
+		#[arg(long, conflicts_with = "stdout")]
+		check: bool,
+		/// Fail instead of warning when an output cannot be produced exactly as
+		/// configured: the formatter fails, or a kind cannot be parsed. Same as
+		/// `[typegen] strict`.
+		#[arg(long)]
+		strict: bool,
+		/// Leave `generatedAt` out of the JSON so identical schemas produce
+		/// identical bytes. Same as `[typegen] generated_at = false`.
+		#[arg(long)]
+		no_generated_at: bool,
+		/// Read the schema document from this file (written by `typegen` or
+		/// `compile`) instead of a database. Nothing connects.
+		#[arg(long, value_name = "SCHEMA_JSON")]
+		from: Option<PathBuf>,
+	},
+	/// Compile the schema modules to schema document v2 without a database.
+	///
+	/// Applies the selected modules, in dependency order, to a throwaway embedded
+	/// engine with no network access, and writes what it stored as schema document
+	/// v2 (and the TypeScript interfaces, when configured). Reads no connection
+	/// settings. Strict: an error diagnostic fails the command.
+	Compile {
+		/// Output path (default: `[typegen] json`, else
+		/// `{folder}/types/schema.json`).
+		#[arg(long)]
+		out: Option<PathBuf>,
+		/// Print the JSON to stdout instead of writing the JSON file.
+		#[arg(long)]
+		stdout: bool,
+		/// Emit compact (single-line) JSON instead of pretty-printed.
+		#[arg(long)]
+		compact: bool,
+		/// Write nothing; exit non-zero when any output is missing or differs from
+		/// what would be generated.
+		#[arg(long, conflicts_with = "stdout")]
+		check: bool,
+		/// Log error diagnostics instead of failing on them. An external emitter that
+		/// cannot run still fails the command.
+		#[arg(long)]
+		lenient: bool,
+		/// Experimental capabilities the compile engine allows, adding to
+		/// `[typegen] experimental`: surrealism, and files and gql, which change nothing.
+		#[arg(long = "allow-experimental", value_name = "FEATURE", value_delimiter = ',')]
+		allow_experimental: Vec<String>,
 	},
 }
 
@@ -224,45 +385,79 @@ enum Commands {
 /// 1.0.0-beta.1 (`unknown target "<rollout-id>"`) and hid `--target` from these
 /// subcommands entirely. `no_subcommand_shadows_a_global_arg_id` pins it.
 #[derive(Subcommand, Debug)]
+enum CompatCommands {
+	/// Show the level, and what SurrealDB is still doing to each table.
+	Status,
+	/// Raise the database to compatibility level 4.
+	Raise {
+		/// Wait for SurrealDB to check every SCHEMAFULL table, and report the
+		/// fields whose records do not fit, with the schema file to change.
+		#[arg(long)]
+		wait: bool,
+		/// How long `--wait` waits, in seconds.
+		#[arg(long, value_name = "SECS", default_value_t = 3600)]
+		timeout_secs: u64,
+		/// Confirm the change. It alters what REMOVE FIELD does, and SurrealDB
+		/// documents no way back.
+		#[arg(long)]
+		yes: bool,
+	},
+}
+
+#[derive(Subcommand, Debug)]
 enum RolloutCommands {
+	/// Record an existing database's schema as the starting point for rollouts.
+	///
+	/// Changes no schema. Only once, before the first rollout.
 	Baseline,
+	/// Write a manifest of the schema folder's changes since the last rollout.
 	Plan {
+		/// A name for the rollout, used in its id.
 		#[arg(long)]
 		name: Option<String>,
+		/// Print the plan, and write nothing.
 		#[arg(long)]
 		dry_run: bool,
-		/// Plan changes to entities that already exist (e.g. tightening an
-		/// ASSERT), not just additions and removals. Rollback restores the
-		/// previous definition, which reverses the schema but not any data
-		/// effect the change had.
+		/// Plan changes to entities that already exist, too.
+		///
+		/// Such as tightening an ASSERT, not just additions and removals.
+		/// Rollback restores the previous definition, which reverses the schema
+		/// but not any data effect the change had.
 		#[arg(long)]
 		allow_modified: bool,
 	},
+	/// Apply a rollout's non-destructive changes, ready for cutover.
 	Start {
 		#[arg(value_name = "ROLLOUT_ID")]
 		rollout: String,
 	},
+	/// Finish a started rollout after cutover: apply its destructive changes.
 	Complete {
 		#[arg(value_name = "ROLLOUT_ID")]
 		rollout: String,
 	},
+	/// Undo a started rollout.
 	Rollback {
 		#[arg(value_name = "ROLLOUT_ID")]
 		rollout: String,
 	},
+	/// Show the rollouts recorded in the database, or one of them.
 	Status {
 		#[arg(value_name = "ROLLOUT_ID")]
 		rollout: Option<String>,
 	},
-	/// Check manifests without connecting. With an id, that manifest; without
-	/// one, every manifest and how they chain, which suits a CI check.
+	/// Check rollout manifests without connecting.
+	///
+	/// With an id, that manifest; without one, every manifest and how they
+	/// chain, which suits a CI check.
 	Lint {
 		#[arg(value_name = "ROLLOUT_ID")]
 		rollout: Option<String>,
 	},
-	/// Run every rollout this database has not run yet, in order. Each one is
-	/// started and completed, except the newest, which is left ready to complete
-	/// so the application can cut over first.
+	/// Run every rollout this database has not run yet, in order.
+	///
+	/// Each one is started and completed, except the newest, which is left ready
+	/// to complete so the application can cut over first.
 	Up {
 		/// Complete the newest rollout too.
 		#[arg(long)]
@@ -275,15 +470,17 @@ enum RolloutCommands {
 		#[arg(long)]
 		dry_run: bool,
 	},
-	/// Give a manifest planned before 1.0.0-beta.6 its own copy of the SQL it
-	/// applies. Run it where the schema folder matches what it was planned from.
+	/// Give a manifest planned before 1.0.0-beta.6 its own copy of its SQL.
+	///
+	/// Run it where the schema folder matches what it was planned from.
 	Freeze {
 		#[arg(value_name = "ROLLOUT_ID")]
 		rollout: String,
 	},
-	/// Drop the newest rollout from the project, as if it had never been
-	/// planned: delete its manifest and directory, and put the snapshots back to
-	/// where they were before it. Only for a rollout no database has completed.
+	/// Drop the newest rollout from the project, as if it had never been planned.
+	///
+	/// Deletes its manifest and directory, and puts the snapshots back to where
+	/// they were before it. Only for a rollout no database has completed.
 	Discard {
 		#[arg(value_name = "ROLLOUT_ID")]
 		rollout: String,
@@ -292,8 +489,9 @@ enum RolloutCommands {
 		#[arg(long)]
 		keep_snapshots: bool,
 	},
-	/// Heal a rollout stuck in an intermediate state without re-running SQL
-	/// steps. Useful when `complete` was killed mid-flight (issue #55) and
+	/// Heal a rollout stuck in an intermediate state, without re-running SQL.
+	///
+	/// Useful when `complete` was killed mid-flight (issue #55) and
 	/// `__rollout.status` is still `running_complete` / `running_rollback`.
 	Repair {
 		#[arg(value_name = "ROLLOUT_ID")]
@@ -301,147 +499,134 @@ enum RolloutCommands {
 	},
 }
 
-/// The (schema module x database target) matrix one invocation operates on.
-///
-/// With no `[schema.*]`/`[target.*]` sections and no selection flags this is a
-/// single pair -- the default module against the ambient connection -- which is
-/// exactly the pre-1.0 behaviour.
-#[derive(Debug)]
-struct Selection {
-	targets: Vec<Target>,
-	/// Modules in dependency order. Applies to every target, then filtered by the
-	/// target's own `schemas` list.
-	modules: Vec<Module>,
+/// Warn that connection flags do nothing on a command that never connects.
+fn warn_unused_connection_flags(command: &str, args: &Cli) {
+	let used = !args.target.is_empty()
+		|| args.all
+		|| args.host.is_some()
+		|| args.ns.is_some()
+		|| args.db.is_some()
+		|| args.user.is_some()
+		|| args.pass.is_some()
+		|| args.auth_level.is_some()
+		|| args.connect_timeout_secs.is_some()
+		|| args.query_timeout_secs.is_some();
+	if used {
+		log::warn!(
+			"{command} never connects to a database, so the connection and target flags were \
+			 ignored"
+		);
+	}
 }
 
-impl Selection {
-	fn resolve(
-		project: &ProjectConfig,
-		base: &DbCfg,
-		schemas: &[String],
-		targets: &[String],
-		all: bool,
-		no_deps: bool,
-	) -> Result<Self> {
-		// Modules: explicit --schema, else every declared module, else the default.
-		let declared: Vec<String> = project.schema.keys().cloned().collect();
-		let declared_list = if declared.is_empty() {
-			"(none)".to_string()
-		} else {
-			declared.join(", ")
-		};
-		let wanted: Vec<String> = if !schemas.is_empty() {
-			for name in schemas {
-				if !project.schema.contains_key(name) && name != Module::DEFAULT_NAME {
-					bail!("unknown schema module {name:?}; declared modules are: {declared_list}");
-				}
+/// The commands that read only files: `compile`, and `typegen --from`. They run before
+/// anything reads connection settings, so no `SURREALDB_*` variable or `.env` file can
+/// reach them. Returns `false` for every other command.
+async fn run_offline(args: &Cli) -> Result<bool> {
+	let folder =
+		args.folder.clone().unwrap_or_else(|| surrealkit::constants::DEFAULT_ROOT_DIR.to_string());
+	match &args.command {
+		Commands::Compile {
+			out,
+			stdout,
+			compact,
+			check,
+			lenient,
+			allow_experimental,
+		} => {
+			warn_unused_connection_flags("compile", args);
+			let project = ProjectConfig::load(None)?;
+			let modules = select_modules(&project, &args.schema, args.all, args.no_deps)?;
+			let typegen_cfg = surrealkit::variables::load_typegen_config(None)?;
+			// `sync` and `typegen` write the configured JSON in the configured version; compile
+			// writing v2 there would make the commands overwrite one another.
+			if out.is_none()
+				&& !*stdout && typegen_cfg.json_path()?.is_some()
+				&& typegen_cfg.schema_version()? != surrealkit::typegen::SchemaVersion::V2
+			{
+				anyhow::bail!(
+					"compile writes schema document v2, but [typegen] json is the v1 document \
+					 `sync` and `typegen` write (schema_version is 1 unless set); set [typegen] \
+					 schema_version = 2 so that every command writes v2 there, or pass --out or \
+					 --stdout"
+				);
 			}
-			schemas.to_vec()
-		} else if all || !declared.is_empty() {
-			declared
-		} else {
-			vec![Module::DEFAULT_NAME.to_string()]
-		};
-
-		// `--schema billing` pulls in `core` by default, like `cargo build -p`, so a
-		// module is never applied before what it depends on. --no-deps opts out.
-		let ordered = if no_deps {
-			let mut only = wanted;
-			only.sort();
-			only
-		} else {
-			project.module_order(&wanted)?
-		};
-		let modules = ordered
-			.into_iter()
-			.map(Module::new)
-			.collect::<Result<Vec<_>>>()
-			.context("resolving selected schema modules")?;
-
-		// Targets: explicit --target, else --all, else primary, else the ambient one.
-		let resolved = if !targets.is_empty() {
-			targets
-				.iter()
-				.map(|name| {
-					let tc = project.target.get(name).ok_or_else(|| {
-						anyhow::anyhow!(
-							"unknown target {name:?}; declared targets are: {}",
-							if project.target.is_empty() {
-								"(none)".to_string()
-							} else {
-								project.target.keys().cloned().collect::<Vec<_>>().join(", ")
-							}
-						)
-					})?;
-					Target::resolve(name, tc, base)
-				})
-				.collect::<Result<Vec<_>>>()?
-		} else if all && !project.target.is_empty() {
-			project
-				.target
-				.iter()
-				.map(|(n, tc)| Target::resolve(n, tc, base))
-				.collect::<Result<Vec<_>>>()?
-		} else if let Some((n, tc)) = project.target.iter().find(|(_, t)| t.primary).or_else(|| {
-			// A single declared target is unambiguous without `primary`.
-			(project.target.len() == 1).then(|| project.target.iter().next()).flatten()
-		}) {
-			vec![Target::resolve(n, tc, base)?]
-		} else {
-			vec![Target::implicit(base.clone())]
-		};
-
-		Ok(Self {
-			targets: resolved,
-			modules,
-		})
-	}
-
-	fn targets(&self) -> &[Target] {
-		&self.targets
-	}
-
-	/// The selected modules that `target` accepts, honouring its `schemas` list.
-	fn modules_for(&self, target: &Target) -> Vec<Module> {
-		self.modules.iter().filter(|m| target.allows(m.name())).cloned().collect()
-	}
-
-	fn pairs(&self) -> usize {
-		self.targets.iter().map(|t| self.modules_for(t).len()).sum()
-	}
-
-	/// True when output should be grouped and summarised per pair.
-	fn is_fan_out(&self) -> bool {
-		self.pairs() > 1
-	}
-
-	/// The single selected module, for commands that cannot fan out.
-	fn single_module(&self) -> Result<&Module> {
-		match self.modules.as_slice() {
-			[one] => Ok(one),
-			other => bail!(
-				"this command operates on one schema module at a time ({} selected); \
-				 pass --schema <NAME>",
-				other.len()
-			),
+			let raw_vars: Vec<(String, String)> =
+				args.var.iter().map(|s| parse_var_flag(s)).collect::<anyhow::Result<_>>()?;
+			let mut experimental = typegen_cfg.experimental.clone();
+			experimental.extend(allow_experimental.iter().cloned());
+			surrealkit::compile::run_compile(
+				&project,
+				&folder,
+				&modules,
+				&surrealkit::compile::CompileOpts {
+					experimental,
+					// Files and flags only: no SURREALKIT_VAR_* from the environment.
+					vars: TemplateVars {
+						vars: build_project_vars(&raw_vars, None)?,
+					},
+					expected_engine: typegen_cfg.engine.clone(),
+				},
+				&TypegenOpts {
+					out: out.clone().or(typegen_cfg.json_path()?),
+					stdout: *stdout,
+					pretty: !compact,
+					ts_out: typegen_cfg.typescript_path()?,
+					ts_format: typegen_cfg.format.clone(),
+					strict: !lenient,
+					check: *check,
+					omit_generated_at: true,
+					schema_version: surrealkit::typegen::SchemaVersion::V2,
+					emitters: typegen_cfg.emitters()?,
+					acknowledge: typegen_cfg.acknowledgements()?,
+					// --lenient tolerates diagnostics, never an emitter that cannot run.
+					emitter_failures_fatal: true,
+					ts_opts: typegen_cfg.ts_opts.clone(),
+				},
+			)
+			.await?;
+			Ok(true)
 		}
-	}
-
-	/// The single selected target, for commands that must not fan out.
-	///
-	/// Rollout execution is a locked, resumable state machine with one
-	/// `__rollout` record per database. Fanning one rollout id across N targets
-	/// would turn a partial failure into N databases sitting in different phases,
-	/// so these commands refuse rather than loop.
-	fn single_target(&self) -> Result<&Target> {
-		match self.targets.as_slice() {
-			[one] => Ok(one),
-			other => bail!(
-				"this command operates on one database target at a time ({} selected); \
-				 pass --target <NAME>",
-				other.len()
-			),
+		Commands::Typegen {
+			out,
+			stdout,
+			compact,
+			typescript,
+			check,
+			strict,
+			no_generated_at,
+			from: Some(from),
+		} => {
+			warn_unused_connection_flags("typegen --from", args);
+			let mut typegen_cfg = surrealkit::variables::load_typegen_config(None)?;
+			if let Some(typescript) = typescript {
+				if surrealkit::variables::is_typescript_file(typescript) {
+					typegen_cfg.filename = None;
+				}
+				typegen_cfg.typescript = Some(typescript.clone());
+			}
+			surrealkit::typegen::run_typegen_from(
+				from,
+				&folder,
+				TypegenOpts {
+					out: out.clone().or(typegen_cfg.json_path()?),
+					stdout: *stdout,
+					pretty: !compact,
+					ts_out: typegen_cfg.typescript_path()?,
+					ts_format: typegen_cfg.format.clone(),
+					strict: *strict || typegen_cfg.strict,
+					check: *check,
+					omit_generated_at: *no_generated_at || !typegen_cfg.stamps_generated_at(),
+					schema_version: typegen_cfg.schema_version()?,
+					emitters: typegen_cfg.emitters()?,
+					acknowledge: typegen_cfg.acknowledgements()?,
+					emitter_failures_fatal: false,
+					ts_opts: typegen_cfg.ts_opts.clone(),
+				},
+			)?;
+			Ok(true)
 		}
+		_ => Ok(false),
 	}
 }
 
@@ -470,27 +655,28 @@ struct PairResult {
 	error: Option<String>,
 }
 
-/// Print the per-pair summary shown after a fan-out run.
+/// Print the per-pair summary shown after a fan-out run. Through the logger,
+/// like the progress around it, so `--json` moves it off stdout.
 fn report_pairs(results: &[PairResult]) {
 	let mw = results.iter().map(|r| r.module.len()).max().unwrap_or(6).max("schema".len());
 	let tw = results.iter().map(|r| r.target.len()).max().unwrap_or(6).max("target".len());
-	println!();
-	println!("  {:<mw$}  {:<tw$}  status", "schema", "target", mw = mw, tw = tw);
-	println!("  {}  {}  ------", "-".repeat(mw), "-".repeat(tw));
+	log::info!("");
+	log::info!("  {:<mw$}  {:<tw$}  status", "schema", "target", mw = mw, tw = tw);
+	log::info!("  {}  {}  ------", "-".repeat(mw), "-".repeat(tw));
 	for r in results {
 		let status = if r.error.is_some() {
 			"FAILED"
 		} else {
 			"ok"
 		};
-		println!("  {:<mw$}  {:<tw$}  {status}", r.module, r.target, mw = mw, tw = tw);
+		log::info!("  {:<mw$}  {:<tw$}  {status}", r.module, r.target, mw = mw, tw = tw);
 	}
 	let failed = results.iter().filter(|r| r.error.is_some()).count();
-	println!();
+	log::info!("");
 	if failed == 0 {
-		println!("{} ok", results.len());
+		log::info!("{} ok", results.len());
 	} else {
-		println!("{} ok, {failed} failed", results.len() - failed);
+		log::info!("{} ok, {failed} failed", results.len() - failed);
 	}
 }
 
@@ -502,15 +688,19 @@ fn report_pairs(results: &[PairResult]) {
 /// timestamp, no target**, `info` on stdout and `warn`/`error` on stderr —
 /// matching the `println!`/`eprintln!` split those calls replaced.
 ///
+/// Under `--json` stdout carries the command's JSON and nothing else, so every
+/// line goes to stderr instead.
+///
 /// `env_logger` is deliberately not used: it writes everything to stderr with a
 /// level prefix, which would be a visible CLI change.
 struct CliLogger {
 	level: log::LevelFilter,
+	json: bool,
 }
 
 impl log::Log for CliLogger {
 	fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-		// Only SurrealKit's own output; dependencies stay quiet unless -v is given.
+		// Only SurrealKit's own output; dependencies stay quiet.
 		metadata.level() <= self.level && metadata.target().starts_with("surrealkit")
 	}
 
@@ -519,6 +709,10 @@ impl log::Log for CliLogger {
 			return;
 		}
 		match record.level() {
+			_ if self.json => {
+				let mut err = std::io::stderr().lock();
+				let _ = writeln!(err, "{}", record.args());
+			}
 			log::Level::Error | log::Level::Warn => {
 				let mut err = std::io::stderr().lock();
 				let _ = writeln!(err, "{}", record.args());
@@ -539,18 +733,73 @@ impl log::Log for CliLogger {
 	}
 }
 
-/// Install the CLI logger. `-v/--verbose` raises the level to `debug`.
-fn init_logging(verbose: bool) {
+/// Serve MCP over stdio.
+///
+/// Installs a logger that writes to stderr, never stdout: on this transport
+/// stdout carries JSON-RPC framing and nothing else. Progress the CLI would have
+/// printed is captured per tool call and returned in the result instead.
+#[cfg(feature = "mcp")]
+async fn run_mcp(args: &Cli) -> Result<()> {
+	use surrealkit::mcp::{ServerConfig, SurrealKitMcp, serve_stdio};
+	use surrealkit::progress::StderrLogger;
+
+	let level = if args.verbose {
+		log::LevelFilter::Debug
+	} else {
+		log::LevelFilter::Info
+	};
+	let _ = CaptureLogger::install(Box::new(StderrLogger), level, args.verbose);
+
+	let overrides = DbOverrides {
+		host: args.host.clone(),
+		ns: args.ns.clone(),
+		db: args.db.clone(),
+		user: args.user.clone(),
+		pass: args.pass.clone(),
+		auth_level: args.auth_level.clone(),
+		folder: args.folder.clone(),
+		connect_timeout_secs: args.connect_timeout_secs,
+		query_timeout_secs: args.query_timeout_secs,
+	};
+	let vars: Vec<(String, String)> =
+		args.var.iter().map(|s| parse_var_flag(s)).collect::<Result<_>>()?;
+
+	// The project root is captured once, here. Nothing afterwards reads or changes
+	// the process working directory: `set_current_dir` is process-global, so under
+	// concurrent tool calls it would be a data race.
+	let root = std::env::current_dir().context("resolving the project root")?;
+	// Template variables may also come from the project's `.env` / `.env.local`,
+	// read once here like the CLI reads it once per run.
+	let dotenv = load_env().map(|env| env.all_vars().clone()).unwrap_or_default();
+	let config = ServerConfig::new(root, overrides, vars)?.with_dotenv(dotenv);
+	log::info!("surrealkit mcp: serving {} over stdio", config.root.display());
+
+	serve_stdio(SurrealKitMcp::new(config)).await
+}
+
+/// Install the process logger. `--verbose` raises the level to `debug`, and
+/// `--json` sends everything to stderr.
+///
+/// `CliLogger` is not installed directly: it becomes the fallback of
+/// [`CaptureLogger`], which routes to a task-local buffer when one is active. No
+/// CLI code path ever activates one, so console output is unchanged, but it means
+/// the MCP server can collect the same progress as data without a second,
+/// impossible, call to `log::set_logger`.
+fn init_logging(verbose: bool, json: bool) {
 	let level = if verbose {
 		log::LevelFilter::Debug
 	} else {
 		log::LevelFilter::Info
 	};
-	let logger = Box::leak(Box::new(CliLogger {
-		level,
-	}));
 	// Only fails if a logger is already installed, which cannot happen here.
-	let _ = log::set_logger(logger).map(|()| log::set_max_level(level));
+	let _ = CaptureLogger::install(
+		Box::new(CliLogger {
+			level,
+			json,
+		}),
+		level,
+		verbose,
+	);
 }
 
 /// Load `.env` / `.env.local` from the current working directory when present.
@@ -564,15 +813,107 @@ fn load_env() -> Option<DotEnv> {
 	}
 }
 
+/// Parse the process's arguments, or leave through [`parse_failure`] when they
+/// do not parse.
+fn parse_args() -> Cli {
+	let mut command = Cli::command();
+	if let Some(invoked) = output::invoked_as(std::env::var(output::INVOKED_AS_VAR).ok().as_deref())
+	{
+		command = command.bin_name(invoked);
+	}
+	let argv: Vec<OsString> = std::env::args_os().collect();
+	command
+		.try_get_matches_from_mut(&argv)
+		.and_then(|matches| Cli::from_arg_matches(&matches))
+		.unwrap_or_else(|err| parse_failure(&err, &command, &argv))
+}
+
+/// Leave after a parse that did not produce a [`Cli`].
+///
+/// Help is clap's, on stdout with exit code 0. `--version` is
+/// [`output::version_line`], or its document under JSON, exit code 0. A usage error is
+/// exit code 2: under JSON (read off the raw arguments, because the parse that
+/// would have decided it is the one that failed) it is the JSON error envelope
+/// on stderr, otherwise clap's text.
+fn parse_failure(err: &clap::Error, command: &clap::Command, argv: &[OsString]) -> ! {
+	let json =
+		|| output::asks_for_json(command, argv, std::env::var(output::JSON_VAR).ok().as_deref());
+	if err.kind() == clap::error::ErrorKind::DisplayVersion {
+		output::print_version(json());
+		exit(0);
+	}
+	if err.use_stderr() && json() {
+		let program = command.get_bin_name().unwrap_or_else(|| command.get_name());
+		let envelope = Envelope::usage(err, program);
+		envelope.eprint();
+		exit(i32::from(envelope.exit_code));
+	}
+	err.exit()
+}
+
+/// Flush both streams and leave.
+///
+/// Belt-and-braces (issue #55): bypass tokio runtime shutdown so the HTTP
+/// client's background connection-pool tasks can't keep the process alive
+/// after the command has finished.
+fn exit(code: i32) -> ! {
+	let _ = std::io::stdout().flush();
+	let _ = std::io::stderr().flush();
+	std::process::exit(code);
+}
+
 #[tokio::main]
-// anyhow::Result rather than Box<dyn Error>: output is identical (Rust prints a
-// failed main's Err via Debug, and Box<dyn Error> already delegated to anyhow's),
-// but it lets this function use bail!/context directly.
-async fn main() -> Result<()> {
+async fn main() {
 	let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
-	let args = Cli::parse();
-	init_logging(args.verbose);
+	let args = parse_args();
+
+	// The MCP server is dispatched before logging is installed, and deliberately
+	// so. Outside `--json`, the CLI logger writes `log::info!` to stdout, which on
+	// the stdio transport is the JSON-RPC channel: every progress line would
+	// corrupt the protocol. `run` is just as wrong for a server, because it
+	// resolves the target selection eagerly, and an unset `pass_env` on some
+	// unrelated target would kill the server at startup instead of being reported
+	// through a tool result.
+	#[cfg(feature = "mcp")]
+	if matches!(args.command, Commands::Mcp) {
+		let code = match run_mcp(&args).await {
+			Ok(()) => 0,
+			Err(err) => {
+				eprintln!("error: {err:#}");
+				1
+			}
+		};
+		exit(code);
+	}
+
+	let json = args.json;
+	init_logging(args.verbose, json);
+	let code = match run(args).await {
+		Ok(code) => code,
+		// The whole context chain on one line, or the envelope under JSON.
+		// Either way nothing more reaches stdout.
+		Err(err) if json => {
+			let envelope = Envelope::failure(&err);
+			envelope.eprint();
+			i32::from(envelope.exit_code)
+		}
+		Err(err) => {
+			eprintln!("error: {err:#}");
+			1
+		}
+	};
+	exit(code);
+}
+
+/// Run the command, returning the exit code it ends with.
+async fn run(args: Cli) -> Result<i32> {
+	let json = args.json;
+	// `compile` and `typegen --from` read only files, so they run before anything
+	// reads connection settings.
+	if run_offline(&args).await? {
+		return Ok(0);
+	}
 	let env = load_env();
 	let overrides = DbOverrides {
 		host: args.host,
@@ -589,7 +930,7 @@ async fn main() -> Result<()> {
 	let raw_vars: Vec<(String, String)> =
 		args.var.iter().map(|s| parse_var_flag(s)).collect::<anyhow::Result<_>>()?;
 	let template_vars = TemplateVars {
-		vars: build_vars(&raw_vars, None)?,
+		vars: build_vars(&raw_vars, env.as_ref().map(DotEnv::all_vars), None)?,
 	};
 
 	let cfg = DbCfg::from_env(env.as_ref(), &overrides)?;
@@ -600,6 +941,7 @@ async fn main() -> Result<()> {
 	// Read before `args.command` is moved. Offline commands use it to refuse a
 	// target selection rather than accept one and silently ignore it.
 	let target_selection_used = !args.target.is_empty() || args.all;
+	let schema_selection_used = !args.schema.is_empty();
 
 	match args.command {
 		Commands::Init {
@@ -637,6 +979,9 @@ async fn main() -> Result<()> {
 			let typegen_cfg = surrealkit::variables::load_typegen_config(None)?;
 			let typegen_ts_out = typegen_cfg.typescript_path()?;
 			let typegen_json_out = typegen_cfg.json_path()?;
+			let typegen_schema_version = typegen_cfg.schema_version()?;
+			let typegen_emitters = typegen_cfg.emitters()?;
+			let typegen_acknowledge = typegen_cfg.acknowledgements()?;
 			if selection.pairs() == 0 {
 				bail!(
 					"refusing filesystem sync: the selected targets accept none of the selected \
@@ -682,7 +1027,7 @@ async fn main() -> Result<()> {
 				let db = connect(target.cfg()).await?;
 				for module in modules {
 					if selection.is_fan_out() {
-						println!("→ {} → {}", module.name(), target.name());
+						log::info!("→ {} → {}", module.name(), target.name());
 					}
 					let (layout, files) =
 						filesystem_sources.get(module.name()).with_context(|| {
@@ -707,6 +1052,11 @@ async fn main() -> Result<()> {
 						typegen_ts_format: typegen_cfg.format.clone(),
 						typegen_ts_opts: typegen_cfg.ts_opts.clone(),
 						typegen_json_out: typegen_json_out.clone(),
+						typegen_strict: typegen_cfg.strict,
+						typegen_omit_generated_at: !typegen_cfg.stamps_generated_at(),
+						typegen_schema_version,
+						typegen_emitters: typegen_emitters.clone(),
+						typegen_acknowledge: typegen_acknowledge.clone(),
 					};
 					let outcome =
 						sync::run_sync_with_filesystem_sources(&db, opts, layout, files).await;
@@ -733,8 +1083,19 @@ async fn main() -> Result<()> {
 			if selection.is_fan_out() {
 				report_pairs(&results);
 			}
-			if results.iter().any(|r| r.error.is_some()) {
-				std::process::exit(1);
+			let failed: Vec<&PairResult> = results.iter().filter(|r| r.error.is_some()).collect();
+			match failed.as_slice() {
+				[] => {}
+				// Each failure has been said already, on stderr. Under JSON the
+				// envelope says it again, as the one document a script reads.
+				_ if !json => return Ok(1),
+				[one] => bail!(
+					"{} → {}: {}",
+					one.module,
+					one.target,
+					one.error.as_deref().unwrap_or_default()
+				),
+				many => bail!("{} of {} schema/target pairs failed", many.len(), results.len()),
 			}
 		}
 		Commands::Rollout {
@@ -894,6 +1255,30 @@ async fn main() -> Result<()> {
 			let db = connect(&cfg).await?;
 			rollout::run_status(&db, &folder, None).await?;
 		}
+		Commands::Compat {
+			command,
+		} => {
+			let db = connect(selection.single_target()?.cfg()).await?;
+			match command {
+				CompatCommands::Status => surrealkit::compat::run_compat_status(&db).await?,
+				CompatCommands::Raise {
+					wait,
+					timeout_secs,
+					yes,
+				} => {
+					surrealkit::compat::run_compat_raise(
+						&db,
+						&folder,
+						surrealkit::compat::CompatRaiseOpts {
+							wait,
+							timeout: std::time::Duration::from_secs(timeout_secs),
+							yes,
+						},
+					)
+					.await?
+				}
+			}
+		}
 		Commands::Apply {
 			path,
 		} => {
@@ -916,8 +1301,27 @@ async fn main() -> Result<()> {
 			timeout_ms,
 			keep_db,
 			schema_from,
+			exec,
+			exec_root_token,
 		} => {
-			run_test(
+			let exec: Vec<String> = match exec {
+				Some(cmd) => {
+					let argv: Vec<String> = cmd.split_whitespace().map(str::to_string).collect();
+					if argv.is_empty() {
+						bail!("--exec needs a command");
+					}
+					argv
+				}
+				None => Vec::new(),
+			};
+			// Under --json the run's report is the document on stdout, the one
+			// `--json-out` writes, rather than the summary for a person.
+			let format = if json {
+				ReportFormat::Json
+			} else {
+				ReportFormat::Human
+			};
+			run_test_to(
 				env.as_ref(),
 				TestOpts {
 					suite,
@@ -933,17 +1337,27 @@ async fn main() -> Result<()> {
 					timeout_ms,
 					keep_db,
 					schema_from,
+					exec,
+					exec_root_token,
 				},
 				template_vars,
 				&overrides,
+				format,
+				&mut std::io::stdout(),
 			)
 			.await?;
 		}
+		#[cfg(feature = "mcp")]
+		Commands::Mcp => unreachable!("dispatched before logging is installed"),
 		Commands::Typegen {
 			out,
 			stdout,
 			compact,
 			typescript,
+			check,
+			strict,
+			no_generated_at,
+			from: _,
 		} => {
 			let mut typegen_cfg = surrealkit::variables::load_typegen_config(None)?;
 			if let Some(typescript) = typescript {
@@ -956,7 +1370,33 @@ async fn main() -> Result<()> {
 			}
 			let ts_out = typegen_cfg.typescript_path()?;
 			let json_out = typegen_cfg.json_path()?;
-			let db = connect(&cfg).await?;
+			let target = selection.typegen_target(schema_selection_used)?;
+			let db = connect(target.cfg()).await?;
+			if json {
+				// The schema document is this command's data, so under --json it
+				// is what stdout carries, as with --stdout, and no file is written.
+				// It is the configured version, as `typegen` would have written.
+				let rendered = match typegen_cfg.schema_version()? {
+					surrealkit::typegen::SchemaVersion::V2 => {
+						let doc = surrealkit::typegen::generate_v2(&db).await?;
+						if compact {
+							serde_json::to_string(&doc)?
+						} else {
+							output::pretty(&doc)
+						}
+					}
+					surrealkit::typegen::SchemaVersion::V1 => {
+						let doc = surrealkit::generate(&db).await?;
+						if compact {
+							serde_json::to_string(&doc)?
+						} else {
+							output::pretty(&doc)
+						}
+					}
+				};
+				println!("{rendered}");
+				return Ok(0);
+			}
 			run_typegen(
 				&db,
 				&folder,
@@ -965,178 +1405,31 @@ async fn main() -> Result<()> {
 					stdout,
 					pretty: !compact,
 					ts_out,
-					ts_format: typegen_cfg.format,
-					ts_opts: typegen_cfg.ts_opts,
+					ts_format: typegen_cfg.format.clone(),
+					strict: strict || typegen_cfg.strict,
+					check,
+					omit_generated_at: no_generated_at || !typegen_cfg.stamps_generated_at(),
+					schema_version: typegen_cfg.schema_version()?,
+					emitters: typegen_cfg.emitters()?,
+					acknowledge: typegen_cfg.acknowledgements()?,
+					emitter_failures_fatal: false,
+					ts_opts: typegen_cfg.ts_opts.clone(),
 				},
 			)
 			.await?;
 		}
+		// Handled by run_offline before anything reads connection settings.
+		Commands::Compile {
+			..
+		} => bail!("compile runs before connection settings are read"),
 	}
 
-	// Belt-and-braces (issue #55): bypass tokio runtime shutdown so the HTTP
-	// client's background connection-pool tasks can't keep the process alive
-	// after a successful command. Errors bubble up via `?` above and still
-	// produce a non-zero exit code through the normal `Result` path.
-	use std::io::Write;
-	let _ = std::io::stdout().flush();
-	let _ = std::io::stderr().flush();
-	std::process::exit(0);
+	Ok(0)
 }
 
 #[cfg(test)]
-mod selection_tests {
-	use surrealkit::config::DbOverrides;
-
+mod cli_tests {
 	use super::*;
-
-	fn base() -> DbCfg {
-		DbCfg::from_env(None, &DbOverrides::default()).expect("base cfg")
-	}
-
-	fn project(raw: &str) -> ProjectConfig {
-		ProjectConfig::parse(raw).expect("parse config")
-	}
-
-	fn resolve(
-		raw: &str,
-		schemas: &[&str],
-		targets: &[&str],
-		all: bool,
-		no_deps: bool,
-	) -> Selection {
-		let schemas: Vec<String> = schemas.iter().map(|s| s.to_string()).collect();
-		let targets: Vec<String> = targets.iter().map(|s| s.to_string()).collect();
-		Selection::resolve(&project(raw), &base(), &schemas, &targets, all, no_deps)
-			.expect("resolve selection")
-	}
-
-	#[test]
-	fn no_config_and_no_flags_is_one_default_pair() {
-		// The pre-1.0 case: exactly today's behaviour, and not fan-out formatted.
-		let sel = resolve("", &[], &[], false, false);
-		assert_eq!(sel.pairs(), 1);
-		assert!(!sel.is_fan_out());
-		assert!(sel.modules_for(&sel.targets()[0])[0].is_default());
-		assert_eq!(sel.targets()[0].name(), "default");
-	}
-
-	#[test]
-	fn declared_modules_are_all_selected_by_default() {
-		let sel = resolve("[schema.core]\n[schema.billing]\n", &[], &[], false, false);
-		assert_eq!(sel.pairs(), 2, "both modules against the ambient target");
-	}
-
-	#[test]
-	fn selecting_a_module_pulls_in_its_dependencies_in_order() {
-		let sel = resolve(
-			"[schema.core]\n[schema.billing]\ndepends_on = [\"core\"]\n",
-			&["billing"],
-			&[],
-			false,
-			false,
-		);
-		let names: Vec<String> =
-			sel.modules_for(&sel.targets()[0]).iter().map(|m| m.name().to_string()).collect();
-		assert_eq!(names, vec!["core", "billing"], "dependency must be applied first");
-	}
-
-	#[test]
-	fn no_deps_selects_only_what_was_asked_for() {
-		let sel = resolve(
-			"[schema.core]\n[schema.billing]\ndepends_on = [\"core\"]\n",
-			&["billing"],
-			&[],
-			false,
-			true,
-		);
-		assert_eq!(sel.modules_for(&sel.targets()[0]).len(), 1);
-		assert_eq!(sel.modules_for(&sel.targets()[0])[0].name(), "billing");
-	}
-
-	#[test]
-	fn all_expands_to_the_full_matrix() {
-		let sel = resolve(
-			"[schema.core]\n[schema.billing]\n[target.acme]\n[target.globex]\n",
-			&[],
-			&[],
-			true,
-			false,
-		);
-		assert_eq!(sel.pairs(), 4, "2 modules x 2 targets");
-		assert!(sel.is_fan_out());
-	}
-
-	#[test]
-	fn a_targets_schema_list_filters_the_matrix() {
-		let sel = resolve(
-			"[schema.core]\n[schema.billing]\n\
-			 [target.acme]\n[target.warehouse]\nschemas = [\"core\"]\n",
-			&[],
-			&[],
-			true,
-			false,
-		);
-		// acme takes both; warehouse only core.
-		assert_eq!(sel.pairs(), 3);
-	}
-
-	#[test]
-	fn a_single_declared_target_is_used_without_being_marked_primary() {
-		let sel = resolve("[target.only]\nns = \"x\"\n", &[], &[], false, false);
-		assert_eq!(sel.targets().len(), 1);
-		assert_eq!(sel.targets()[0].name(), "only");
-		assert_eq!(sel.targets()[0].cfg().ns(), "x");
-	}
-
-	#[test]
-	fn primary_is_chosen_when_several_targets_exist() {
-		let sel = resolve("[target.a]\n[target.b]\nprimary = true\n", &[], &[], false, false);
-		assert_eq!(sel.targets().len(), 1);
-		assert_eq!(sel.targets()[0].name(), "b");
-	}
-
-	#[test]
-	fn unknown_module_is_rejected_and_lists_the_declared_ones() {
-		let err = Selection::resolve(
-			&project("[schema.core]\n"),
-			&base(),
-			&["ghost".to_string()],
-			&[],
-			false,
-			false,
-		)
-		.unwrap_err()
-		.to_string();
-		assert!(err.contains("ghost"), "got: {err}");
-		assert!(err.contains("core"), "should list declared modules: {err}");
-	}
-
-	#[test]
-	fn unknown_target_is_rejected_and_lists_the_declared_ones() {
-		let err = Selection::resolve(
-			&project("[target.acme]\n"),
-			&base(),
-			&[],
-			&["ghost".to_string()],
-			false,
-			false,
-		)
-		.unwrap_err()
-		.to_string();
-		assert!(err.contains("ghost") && err.contains("acme"), "got: {err}");
-	}
-
-	#[test]
-	fn single_module_errors_when_several_are_selected() {
-		let sel = resolve("[schema.a]\n[schema.b]\n", &[], &[], false, false);
-		assert!(sel.single_module().is_err(), "commands that cannot fan out must refuse");
-	}
-
-	#[test]
-	fn single_target_errors_when_several_are_selected() {
-		let sel = resolve("[target.a]\n[target.b]\n", &[], &[], true, false);
-		assert!(sel.single_target().is_err(), "rollout commands must not fan out across targets");
-	}
 
 	/// A subcommand arg whose clap id matches a global arg's id is silently
 	/// swallowed: clap skips propagating the global into that subcommand, and the

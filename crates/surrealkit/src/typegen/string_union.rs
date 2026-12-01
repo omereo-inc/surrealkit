@@ -18,6 +18,7 @@ pub(super) fn string_union_values(ty: &FieldType) -> Option<Vec<&str>> {
 	for variant in variants {
 		let FieldType::Literal {
 			value: Value::String(s),
+			literal_type: None,
 		} = variant
 		else {
 			return None;
@@ -100,6 +101,7 @@ mod tests {
 	fn lit(value: Value) -> FieldType {
 		FieldType::Literal {
 			value,
+			literal_type: None,
 		}
 	}
 

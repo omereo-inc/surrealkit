@@ -7,9 +7,13 @@ produces the same database metadata, apart from the safety refusal for an empty
 filesystem source set described below. Upgrading and running `surrealkit sync`
 on an existing project re-applies nothing and prunes nothing.
 
-Seven things do need attention, and 1.0.0-beta.6 adds five more (8 to 12).
+Seven things do need attention, 1.0.0-beta.6 adds five more (8 to 12), and
+1.0.0-beta.7 two more (13 and 14), 1.0.0-beta.8 five more (15 to 19), and
+1.0.0-rc.1 three more (20 to 22). 1.0.0-rc.1 needs SurrealDB 4.0 (20); stay on
+1.0.0-beta.8 while your servers run 3.x.
 Upgrading from 0.7.0 or any 1.0 beta carries existing state forward; CI checks
-that against every published release.
+that against every published release, written on SurrealDB 3.3 and carried on
+after the datastore is upgraded to 4.0.
 
 ### 1. Move `database/seed.surql`
 
@@ -300,6 +304,299 @@ Nothing to do. `[typegen]` takes a `filename` for the file inside the
 itself, e.g. `typescript = "src/types/database.ts"` (#75).
 `surrealkit typegen --typescript <path>` overrides it for one run.
 
+### 13. `-v` is the version, and failures read `error: …` (1.0.0-beta.7)
+
+SurrealKit is now also `surreal kit`, a component of the `surreal` CLI, and
+reports its version and its failures the way every component does.
+
+- `-v` prints the version, `<version> for <os> on <arch>`, as `--version` and
+  `-V` do. If you passed `-v` for verbose output, pass `--verbose`.
+- A failure prints `error: <message>` on one line, with the whole cause chain,
+  instead of `Error: <message>` and a `Caused by:` list. The exit code is
+  unchanged.
+- `--json` is new: see [Version and output for scripts](README.md#version-and-output-for-scripts).
+
+### 14. A rollout id has to be a plain name (1.0.0-beta.7)
+
+A manifest's `id` names its directory, `rollouts/<id>/`, which `rollout
+discard` deletes. An id that contains `/` or `\`, or is `.` or `..`, is now
+refused when the manifest is loaded, because `id = "../../src"` made `rollout
+discard --keep-snapshots` delete the project's `src/`. Every id `rollout plan`
+writes is already a plain name, so this only affects a manifest whose id was
+edited by hand.
+
+### 15. Typegen reads the selected target and writes atomically (1.0.0-beta.8)
+
+`surrealkit typegen` used to connect through the ambient connection even when
+`surrealkit.toml` declared targets, so `--target` and `primary = true` were
+ignored. It now resolves its database like the other single-target commands:
+`--target`, else the `primary` target, else the only declared target, else the
+ambient connection. A project with exactly one declared target therefore
+introspects that target now; pass nothing extra if that is the database you
+meant, or remove the `[target.*]` section if it is not.
+
+Unknown keys in `[typegen]` are now an error instead of being ignored. Fix the
+key the error names. `typegen --stdout` now still writes configured TypeScript.
+
+Generated files are now written atomically and left untouched when their bytes
+would not change, and the formatter runs on a temporary sibling
+(`index.surrealkit-tmp-<pid>-<n>.ts`) instead of the file itself. If your
+formatter only accepts files matching a pattern, make sure that name matches
+too. New opt-ins: `[typegen] strict`, `[typegen] generated_at = false`, and
+`surrealkit typegen --check`.
+
+### 16. Typegen parses every SurrealDB 3.x kind (1.0.0-beta.8)
+
+These are changes to v1 output that need no opt-in: they are parser fixes.
+`schema.json` and the generated TypeScript change only where the old parser was
+wrong; a schema it already understood produces the same bytes (CI pins that).
+Where it was wrong, the output is now correct:
+
+- Fields rendered `TYPE object FLEXIBLE` (every FLEXIBLE field on 3.x), or with
+  `COMPUTED` or `INLINE` after the kind, used to get an `unknown` type whose
+  `rawType` included the keyword. They now have their real kind.
+- `regex`, `range`, `table<…>`, `file<…>`, tuples `[A, B]`, object literals
+  `{ a: int }` and float, decimal and duration literals were `unknown`. They are
+  now the primitives `regex` and `range`, and the kinds `table`, `file`,
+  `tuple` and `object`; float, decimal and duration literals carry a `type`
+  beside their `value` (decimals and durations as exact strings). TypeScript maps
+  them to `Table`, `FileRef`, `Range`, tuple and object types.
+- A backtick-quoted field name containing a dot is one TypeScript key rather
+  than a nested object.
+
+A field without `TYPE` is unchanged: still `{"kind":"unknown","source":""}`
+and `unknown` in TypeScript, now with an info diagnostic. (Schema document v2
+calls it `any`.)
+
+Library users matching on `FieldType` or `PrimitiveType` have new variants to
+handle, and `FieldType::Literal` has a `literal_type` field. Anything typegen
+still cannot represent is reported as a `Diagnostic`
+(`typegen::generate_with_diagnostics`), and `strict` fails on errors.
+
+### 17. Effect-native typegen (1.0.0-beta.8)
+
+Nothing to change. Relative to the parser fixes in entry 16 (and the behaviour
+changes in entry 15), every part is opt-in: with no new configuration,
+`schema.json` and the generated TypeScript interfaces are what entry 16 describes.
+
+What changes **without** opting in, across entries 15 and 16 and the tester
+section (everything else below is opt-in):
+
+- Unknown keys in `[typegen]` are an error, and `typegen` connects to the
+  selected (or only declared) target instead of the ambient connection (entry 15).
+- The formatter runs on a temporary sibling file, not the output file (entry 15).
+- v1 `schema.json` and the TypeScript interfaces change where the old parser was
+  wrong (entry 16), including a field whose VALUE, ASSERT or PERMISSIONS reads a
+  field named like a clause keyword (`type`, `value`, `comment`), which used to
+  be retyped; `FieldType` and `PrimitiveType` gain variants for library users.
+- `surrealkit test --schema-from` wins over a suite's `schema_from`, and a suite
+  whose preparation fails has its database removed (tester section).
+
+- `[typegen] schema_version = 2` writes [schema document v2](docs/typegen/schema-document-v2.md)
+  instead of the v1 JSON (the TypeScript interfaces do not change).
+- `surrealkit compile` builds that document from the schema files in an embedded,
+  network-free engine (it writes `[typegen] json` only with `schema_version = 2`,
+  since `sync` and `typegen` write that file too); `typegen --from <schema.json>`
+  works from a document on disk.
+- `[typegen.emit.<name>]` runs external emitters such as `effect-surrealkit`
+  ([protocol](docs/typegen/external-emitters.md)). A failing emitter fails every
+  `--check` and `compile`, even `compile --lenient`.
+- `[typegen] acknowledge = { "<code>" = "<reason>" }` lets an error diagnostic
+  through a strict run without turning strictness off; `[typegen] engine` names
+  the SurrealDB minor you deploy to, which `compile` compares with its embedded
+  engine.
+- `vite-plugin-surrealkit` gains `mode: 'generate'`, which compiles instead of syncing.
+- `surrealkit test --exec <cmd>` runs a command against each prepared suite database
+  (and `--schema-from` now wins over a suite's `schema_from`; see the tester section).
+
+### 18. Rollout bookkeeping retries transaction conflicts (1.0.0-beta.8)
+
+Nothing to change. On a distributed SurrealDB, the small writes a rollout makes
+around its steps (taking and releasing the lock, recording each step, moving the
+status) can lose a transaction conflict. One lost conflict used to fail the run
+even when every step had run, and could leave the lock behind. Now:
+
+- Those writes are retried with backoff, up to six attempts, and each retry is
+  logged as a warning.
+- A rollout's record is read and written by its record id rather than by
+  scanning `__rollout`.
+- `rollout start` on a rollout that is `ready_to_complete` does nothing. It used
+  to write the status twice more, and a conflict between the two writes left the
+  rollout back in `running_start`. On a rollout that is `running_complete`, or
+  that failed while completing, `start` now refuses and points at
+  `rollout complete`.
+- `rollout repair` on a `running_start` rollout whose start steps all ran moves it
+  to `ready_to_complete` instead of `failed`.
+- `rollout complete` on a `failed` rollout refuses when its start phase did not
+  finish. Run `rollout start` again first; it carries on from the first step that
+  did not finish.
+- A lock's owner is now `<SURREALKIT_OWNER or surrealkit>/<pid>/<8 hex
+  characters>`. Containers reuse pids, so two CI runs could share the old
+  `surrealkit/<pid>` owner and release each other's lock. A release that fails is
+  reported with the statement that clears the lock, and that statement names the
+  lock's real partition (`lock@<module>` for a named module). A lock row written
+  by an older release is honoured until it expires, as before.
+
+### 19. SurrealDB 4.0, and no RocksDB engine (1.0.0-beta.8)
+
+SurrealKit builds against the SurrealDB 4.0 SDK, so embedded engines (`mem://`,
+`surrealkv://`) are 4.0. It still works with servers from 3.2.0 on, so a 3.x
+server needs no upgrade. CI tests servers 3.2.0, 3.2.4, 3.3.0 and 4.0.0.
+
+If you use SurrealKit as a library, your own `surrealdb` dependency moves to 4.0
+with it. The `Surreal` handle you pass in and the `surrealdb_types` values that
+come back are the 4.0 SDK's types, so a project still on `surrealdb` 3.x does not
+compile until it upgrades.
+
+SurrealDB 4.0 has no RocksDB engine, so the `kv-rocksdb` cargo feature is gone
+and `embedded` enables `kv-surrealkv` and `kv-mem`. A build that named
+`kv-rocksdb` fails to resolve; use `kv-surrealkv` instead.
+
+The embedded engine checks only the `surrealism` experimental capability. It
+gates nothing else, so `DEFINE BUCKET`, `DEFINE CONFIG GRAPHQL` and the GQL
+front-end need no capability. `surrealkit compile --allow-experimental` and
+`[typegen] experimental` still accept `files` and `gql`; they change nothing and
+`provenance.capabilities` still records them.
+
+`surrealkit compile` therefore describes SurrealDB 4.0, and 4.0 differs from 3.3
+where SurrealKit reads it:
+
+- A nested field needs its parent declared first: `DEFINE FIELD prefs.locale
+  ON person` fails unless `prefs` is defined, and so does a nested field in a
+  field with no type. Compile refuses such a schema; against a 3.x server the
+  diagnostic `field-parent-implicit` still reports it.
+- `DEFINE MODULE` defines an extension. The embedded engine needs `DIGEST` on
+  it when it cannot read the archive. Schema document v2 still lists it under
+  `modules` as `mod::<name>`, and does not carry its `digest` and
+  `capabilities`, which compile reports as `definition-unsupported` warnings.
+- `provenance.adapter` is `structure-4.0` for a 4.0 engine, so a document
+  compiled with this version differs from one compiled before (the engine
+  version, the adapter and the declared parents). A project pinned to
+  `[typegen] engine = "3.3"` gets the error `compile-engine-mismatch`.
+- `DEFINE TYPE` is not part of schema document v2. Each one is reported as a
+  `definition-unsupported` warning.
+
+Running the 4.0 engine under a current-thread `#[tokio::test]` runtime overflowed
+Rust's 2 MiB test-thread stack in SurrealKit's own suite (unoptimised builds), so
+`.cargo/config.toml` sets `RUST_MIN_STACK` to 8 MiB. Do the same if your tests
+run the embedded engine and overflow.
+
+### 20. SurrealDB 4.0 or later only (1.0.0-rc.1)
+
+SurrealKit refuses a server older than 4.0, on every command and in the
+library's `Sync`, `Rollout`, `Rollouts` and `Seed`:
+
+```
+error: SurrealKit 1.0.0-rc.1 needs SurrealDB 4.0 or later, and this server is 3.3.5.
+```
+
+The 4.0 SDK still connects to 3.x, but this release relies on how 4.0 treats
+records that already exist (21 and 22) and writes SurrealQL only 4.0 reads.
+Keep 1.0.0-beta.8 until your servers run 4.0. A server that denies the
+`version` method is let through with a warning.
+
+To upgrade, follow SurrealDB's 3.x to 4.x guide: export first, move to the latest
+3.3, then start 4.0 on the same files with
+`SURREAL_EXPERIMENTAL_UPGRADE_FROM_3X=true`. SurrealKit's state in `__entity`
+and `__rollout` comes through as it is, and a rollout in flight on 3.x finishes
+on 4.0.
+
+### 21. `MIGRATE EXISTING ROWS` in schema files (1.0.0-rc.1)
+
+Nothing to change unless you use it. SurrealDB 4.0 lets a `DEFINE FIELD` say
+what the records a table already holds become:
+
+```surql
+DEFINE FIELD stock ON product TYPE int
+    MIGRATE EXISTING ROWS AS stock_to_int USING <int> $value FALLBACK 0;
+```
+
+Write the clause in the schema file, next to the definition, and leave it
+there. SurrealKit runs each named migration once:
+
+- Sync and rollouts read which names a table has run (`INFO FOR TABLE`), and
+  send a statement whose name has run without its clause. SurrealDB itself
+  writes nothing for a `DEFINE FIELD` carrying a name it has run, so a later
+  change to that field's `PERMISSIONS` or `COMMENT` would otherwise be lost.
+- SurrealKit records the clause it ran under each name in a new `__entity`
+  partition, `migration`. A name reused for another transform is refused.
+- A field an index reads cannot be migrated. SurrealKit removes those indexes,
+  applies the file, and defines them again. A `UNIQUE` index does not hold while
+  it is gone, and SurrealKit warns. Define an index after the field it reads.
+- A migration's `USING` reads only `$value`, the field's own value. A rename,
+  which copies one field into another, still needs an `UPDATE` in a rollout
+  `run_sql` step.
+- `ALTER TABLE t MIGRATE EXISTING ROWS AS n REMOVE UNDECLARED FIELDS` is the one
+  `ALTER` a schema file may hold. Every other `ALTER` is still refused.
+- `DEFINE TYPE` (4.0's named types) and `DEFINE EXTENSION` are tracked like any
+  other definition: as the kinds `type` and `module`.
+
+The catalog leaves the clause out of a statement's hash, so taking it out of a
+file later is not a change. Catalog snapshots gain an optional `migration` name
+per entity; older snapshots read as before.
+
+`rollout plan` treats a migration as a change it can plan without
+`--allow-modified`:
+
+- The start phase applies the file, as for any change.
+- Restoring the old definition cannot undo a migration, because the records no
+  longer fit it. So the rollback phase gets a `revert_migration` step for the
+  author to fill in with the reverse transform:
+
+  ```toml
+  [[steps]]
+  id = "revert_product_stock"
+  phase = "rollback"
+  kind = "revert_migration"
+  table = "product"
+  field = "stock"
+  name = "stock_to_int_revert"
+  using = ""        # what an int becomes again, for example <string> $value
+  fallback = ""     # the value stored when `using` fails, for example ''
+  ```
+
+  `rollout lint` and `rollout start` refuse the manifest while `using` is empty,
+  or when it holds something SurrealDB refuses in a transform: a statement such
+  as `IF` or `SELECT`, a parameter other than `$value`, or an `fn::` call. If
+  the server still refuses the revert when it runs, fix the step and run
+  `rollout rollback` again: a rollback accepts a manifest that changed only in
+  steps that have not run. Deleting the step makes the rollout irreversible:
+  `rollout status` reports `irreversible`, and `rollout rollback` refuses once
+  the migrating step has run.
+- SurrealDB runs each name once per table, even after a revert. When a rolled
+  back rollout is started again, or a file restates a migration that a later one
+  has replaced, SurrealKit runs it again under a new name (`stock_to_int_2`).
+- The complete phase starts with an `await_migrations` step, which waits until
+  SurrealDB has rewritten and checked the migrated tables (an hour at most,
+  `timeout_secs` to change it) and fails if any record does not fit.
+
+A migration converts each record from the moment it commits. Code still reading
+the old shape sees the new values at once. For a change without downtime, add a
+new field, backfill it, and remove the old one in a later rollout.
+
+### 22. Compatibility level 4, and `surrealkit compat` (1.0.0-rc.1)
+
+A database a 4.0 datastore creates is at compatibility level 4. A database a
+3.x datastore created stays at level 3 after the upgrade. At level 4:
+
+- A `SCHEMAFULL` table that holds records refuses a field change they might not
+  fit, unless the `DEFINE FIELD` has `MIGRATE EXISTING ROWS`. Sync and rollouts
+  report the refusal with the clause to add.
+- `REMOVE FIELD` on a `SCHEMAFULL` table clears the values the field held. Sync's
+  prune and a rollout's `remove_legacy_entities` step say so: a dry run labels
+  each such field `deletes stored values (compatibility 4)`, and a real run warns.
+
+`surrealkit status` and `rollout status` now print the server version and the
+level. Two new commands, also MCP tools (`compat_status`, `compat_raise`):
+
+- `surrealkit compat status`: the level, and for each table the migrations it
+  has run, the fields every record fits, and what SurrealDB is still doing.
+- `surrealkit compat raise --yes [--wait]`: runs `ALTER DATABASE COMPATIBILITY 4`.
+  With `--wait`, it waits for SurrealDB to check every `SCHEMAFULL` table and,
+  for each field whose records do not fit, names the schema file to change and
+  the `MIGRATE EXISTING ROWS` clause to add. Raise the level only once every
+  node runs 4.0.
+
 ## Opting into multiple schema modules
 
 Adopting modules is additive. Your existing schema stays in the default module
@@ -426,6 +723,21 @@ Two behaviour changes:
   allowed to create. Test those creates with a `sql_expect` case that sets its
   own unique values.
 
+### `--schema-from` wins over the suite, and `--exec` (1.0.0-beta.8)
+
+- `surrealkit test --schema-from <source>` now overrides a suite's own
+  `schema_from`, as the documentation always said. Before, a suite that set
+  `schema_from` ignored the flag. If you relied on that, drop the flag for those
+  runs or select the suites with `--suite`.
+- A suite whose preparation fails (setup, sync, seed or fixtures) now has its
+  database removed like any other; before, it was left on the server.
+- New: `surrealkit test --exec <cmd>` runs a command against each prepared suite
+  database before teardown (see the README); it gets a token scoped to that
+  database, and the root token only with `--exec-root-token`. Library users
+  constructing `tester::TestOpts` with a struct literal add `exec: Vec::new()` and
+  `exec_root_token: false` (or use `..Default::default()`, which `TestOpts` now
+  implements).
+
 ## If you use the Rust library
 
 ### `Rollout` no longer writes to disk
@@ -446,6 +758,50 @@ Rollout::new(spec, files).start(&db).await?;
 // 1.0: opt back into the filesystem workflow
 Rollout::new(spec, files).folder("database").start(&db).await?;
 ```
+
+### SurrealDB 4 (1.0.0-rc.1)
+
+- `Sync::run`, `Rollout::{start, complete, rollback}`, `Rollouts::{pending, up}`
+  and `Seed::run` return an error against a server older than 4.0
+  (`surrealkit::core::ensure_supported_server`).
+- `RolloutAction` has two more variants, `RevertMigration` and
+  `AwaitMigrations`, built with `RolloutStep::revert_migration` and
+  `RolloutStep::await_migrations`. A `match` over `RolloutAction` needs arms for
+  them.
+- `EntityKind::Type` is new. `CatalogEntity` has a `migration` field and
+  `CatalogDiff` a `migrated` field, so a struct literal of either needs them.
+- `surrealkit::compat` has `run_compat_status` and `run_compat_raise`, which back
+  the CLI's `compat` command.
+
+### `RolloutRename` names its copy step and whether it is confirmed
+
+`RolloutSpec::renames` used to be reserved: `RolloutRename` had `kind`,
+`scope`, `from` and `to`, and execution ignored it. `rollout plan` now records
+each field rename it proposes there (see "Renaming a field" in the README),
+with two more fields:
+
+- `step: Option<String>`, the id of the start-phase `run_sql` step that copies
+  the values.
+- `confirmed: bool`, which `plan` writes as `false`. `rollout lint`,
+  `rollout start`, `rollout up` and `Rollout::start` refuse an entry that names
+  a step until it is `true`. They also refuse an entry whose step is missing or
+  is not a start-phase `run_sql` step, one on a table that the rollout's schema
+  files (or, for `start`, `up` and `Rollout::start`, the database) do not
+  define as `SCHEMAFULL`, and a confirmed entry on a database below
+  compatibility level 4. A `Rollout` defined in code is checked against the
+  target files passed to `Rollout::new`, so pass the files that define the
+  table.
+
+An entry with no `step` and `confirmed` left `false` is a hint as earlier
+releases wrote it. It behaves as it did: it loads, execution ignores it (now
+with a warning that it is a legacy hint), and it serializes without either new
+field, so a manifest or a code-defined rollout that carries one keeps its
+checksum. An entry with `confirmed = true` and no `step` is not a legacy hint
+and is refused.
+
+A struct literal of `RolloutRename` needs the two fields. Build one with
+`RolloutRename::field(table, from, to)`, adding `.copied_by(step)` for a copy,
+or end the literal with `..Default::default()`.
 
 ### Applying a named module
 
@@ -515,6 +871,31 @@ PrepareWarning}`, `tester::SchemaSource`, `typegen::typescript_file`.
 only with `.folder(..)`, which says where `rollouts/<id>/` is. Without it, start
 fails before recording anything.
 
+From 1.0.0-beta.7:
+
+| 1.0.0-beta.6 | 1.0.0-beta.7 |
+|---|---|
+| `typegen::run_typegen(db, folder, ns, db, opts)` | `run_typegen(db, folder, opts)`; the namespace and database come from the connection |
+| `sync::SyncOpts { .. }` | gains `typegen_json_out` |
+| `variables::TypegenConfig { .. }` | gains `json`; `json_path()` resolves the file |
+| `tester::run_test(..)` | unchanged; `run_test_to(.., format, out)` writes the report to any writer |
+
+From 1.0.0-beta.8:
+
+| 1.0.0-beta.7 | 1.0.0-beta.8 |
+|---|---|
+| `Rollout::start` on a rollout that is ready to complete | returns `Ok` and writes nothing, where it ran the start phase again |
+| `Rollout::start` on a rollout that is completing, or failed while completing | fails, pointing at `complete` |
+| `Rollout::complete` on a rollout that failed before its start phase finished | fails, where it ran the complete phase |
+| `Surreal<Any>` and `surrealdb_types` from `surrealdb` 3.3 | from `surrealdb` 4.0; your own dependency moves to 4.x (19) |
+
+New: `tester::{run_test_report, ReportFormat, RunReport, SuiteReport, CaseReport,
+AssertionReport}`, `typegen::write_json`, `selection::Selection` (the module and
+target matrix the CLI resolves), `progress::{CaptureLogger, StderrLogger,
+ProgressSink, capture, propagate}`, `paths::safe_join`, and two modules behind
+features: `templates` (the `init` template engine, enabled by `cli`) and `mcp`
+(the MCP server).
+
 Those last two are internal plumbing for the pre-1.0.0-beta.2 manifest fallback
 and are now `#[doc(hidden)]`. They were added in beta.2 and the fallback goes in
 1.1.0, so neither is intended to be called directly. Pass the prefixes from
@@ -537,6 +918,12 @@ The macros were updated to emit it, so regenerating is enough.
   will change.
 - New `schemas`, `targets` and `all` options map to `--schema`, `--target` and
   `--all`. The default watch globs now cover `database/modules/*/schema`.
+
+### Node 22.21.1 or later
+
+`vite-plugin-surrealkit` now declares `engines.node` as `>=22.21.1`, raised
+from `^20.19.0 || >=22.12.0`. Node 20 and Node 22 before 22.21.1 are no longer
+supported or tested; move to Node 22.21.1 or later.
 
 ### 0.2.0 requires Vite 8
 

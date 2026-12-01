@@ -12,7 +12,7 @@ The library is useful when you want schema management to happen inside your proc
 
 ```toml
 [dependencies]
-surrealkit = "1.0.0-beta.6"
+surrealkit = "1.0.0-rc.2"
 ```
 
 ---
@@ -27,14 +27,36 @@ only it needs — `clap`, `inquire`, `rustls` (and its `aws-lc-rs` backend) and
 
 ```toml
 [dependencies]
-surrealkit = { version = "1.0.0-beta.6", default-features = false, features = ["kv-mem"] }
+surrealkit = { version = "1.0.0-rc.2", default-features = false, features = ["kv-mem"] }
 ```
 
-Storage engines: `kv-mem` (default), `kv-surrealkv`, `kv-rocksdb`, and `embedded`
-for all three. Remote connections over HTTP need no feature.
+Storage engines: `kv-mem` (default), `kv-surrealkv`, and `embedded` for both. Remote connections over HTTP need no feature.
 
-SurrealKit builds against SurrealDB 3.3, so the embedded engines are 3.3. It
-works with servers from 3.2.0 on. It needs Rust 1.95.
+The `templates` feature carries `surrealkit init`'s template engine (`cli` enables
+it). The `mcp` feature builds the Model Context Protocol server. `mcp` deliberately
+does not imply `cli`, so you can embed the server without pulling clap, inquire or
+rustls into your tree:
+
+```toml
+[dependencies]
+surrealkit = { version = "1.0.0-rc.2", default-features = false, features = ["mcp"] }
+```
+
+```rust,ignore
+use surrealkit::config::DbOverrides;
+use surrealkit::mcp::{ServerConfig, SurrealKitMcp, serve_stdio};
+use surrealkit::progress::{CaptureLogger, StderrLogger};
+
+// stdout is the JSON-RPC channel: install a logger that never writes there.
+let _ = CaptureLogger::install(Box::new(StderrLogger), log::LevelFilter::Info, false);
+
+let config = ServerConfig::new(std::env::current_dir()?, DbOverrides::default(), vec![])?;
+serve_stdio(SurrealKitMcp::new(config)).await?;
+```
+
+SurrealKit builds against SurrealDB 4.0, so the embedded engines are 4.0. It
+needs a SurrealDB 4.0 or later server, and refuses an older one; use
+1.0.0-beta.8 with 3.x. It needs Rust 1.95.
 
 > You do not need these features to target an embedded engine from a library:
 > cargo unifies features across the dependency graph, so enabling e.g.
@@ -63,6 +85,18 @@ RUST_LOG=surrealkit=info cargo run
 
 Errors are still returned as `Result`; logging is for progress, not for failure
 reporting.
+
+### Capturing progress
+
+[`progress::CaptureLogger`] routes records to a task-local buffer when one is
+active and to a fallback logger otherwise, which is how the MCP server returns the
+same progress lines the CLI prints without writing them to stdout. Because
+`log::set_logger` can only be called once per process, a consumer that wants both
+should install `CaptureLogger` with their own logger as the fallback.
+
+Task-locals are not inherited across `tokio::spawn`, so library code that spawns
+wraps its futures in [`progress::propagate`], or captured output from inside them
+would be silently lost.
 
 ## Concepts: sync vs rollout
 
@@ -95,12 +129,12 @@ let db = connect(&cfg).await?;
 
 ### Embedded databases
 
-SurrealKit works against an in-process SurrealDB such as `mem://`, `surrealkv://`, or `rocksdb://`. Because Cargo unifies features across the dependency graph, you only need to enable the engine on **your own** `surrealdb` dependency. SurrealKit itself stays engine-agnostic:
+SurrealKit works against an in-process SurrealDB such as `mem://` or `surrealkv://`. Because Cargo unifies features across the dependency graph, you only need to enable the engine on **your own** `surrealdb` dependency. SurrealKit itself stays engine-agnostic:
 
 ```toml
 [dependencies]
-surrealkit = "1.0.0-beta.6"
-surrealdb = { version = "3", features = ["kv-surrealkv"] }
+surrealkit = "1.0.0-rc.2"
+surrealdb = { version = "4", features = ["kv-surrealkv"] }
 ```
 
 `connect` detects embedded endpoints and skips authentication automatically (a fresh embedded datastore has no users), so the same `DbCfg`/`connect` flow works:
@@ -262,6 +296,8 @@ Each [`RolloutStep`] carries exactly one action, built with a constructor — in
 | `RolloutStep::run_sql(id, phase, sql)` | Run data-mutation SQL (must be safe to re-run) |
 | `RolloutStep::assert_sql(id, phase, sql, expect)` | Assert a query's output equals `expect` |
 | `RolloutStep::remove_entities(id, phase, entities)` | `REMOVE … IF EXISTS` the given objects |
+| `RolloutStep::revert_migration(id, table, field, name, using)` | Rollback only: re-apply the field's definition from before `start`, migrating each value back with `using` |
+| `RolloutStep::await_migrations(id, phase, tables)` | Wait until SurrealDB has rewritten and checked `tables` after a migration |
 
 DDL is made safe to re-apply by [`schema_state::prepare_schema_sql`]: `OVERWRITE`
 for every kind but `DEFINE SEQUENCE`, which is applied with `IF NOT EXISTS`

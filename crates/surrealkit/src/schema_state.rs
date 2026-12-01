@@ -67,7 +67,11 @@ pub enum EntityKind {
 	Model,
 	Sequence,
 	Config,
+	/// A Surrealism module, which SurrealDB 4.0 calls an extension. `DEFINE
+	/// EXTENSION` is read as this kind too.
 	Module,
+	/// A named type (`DEFINE TYPE money AS int`), new in SurrealDB 4.0.
+	Type,
 	/// An unrecognized kind preserved verbatim from persisted state.
 	Other(String),
 }
@@ -91,6 +95,7 @@ impl EntityKind {
 			Self::Sequence => "sequence",
 			Self::Config => "config",
 			Self::Module => "module",
+			Self::Type => "type",
 			Self::Other(s) => s.as_str(),
 		}
 	}
@@ -112,7 +117,8 @@ impl EntityKind {
 			"model" => Self::Model,
 			"sequence" => Self::Sequence,
 			"config" => Self::Config,
-			"module" => Self::Module,
+			"module" | "extension" => Self::Module,
+			"type" => Self::Type,
 			_ => return None,
 		})
 	}
@@ -189,8 +195,14 @@ pub struct CatalogEntity {
 	pub scope: Option<String>,
 	pub name: String,
 	pub source_path: String,
+	/// The statement's hash, without any `MIGRATE EXISTING ROWS` clause: the
+	/// clause says what stored records become, not what the definition is, so
+	/// taking it out of a file later changes nothing.
 	pub statement_hash: String,
 	pub file_hash: String,
+	/// The name of the `MIGRATE EXISTING ROWS` clause the statement carries.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub migration: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -205,6 +217,9 @@ pub struct CatalogDiff {
 	pub added: Vec<CatalogEntity>,
 	pub removed: Vec<CatalogEntity>,
 	pub modified: Vec<CatalogChange>,
+	/// Entities in both catalogs that carry a migration the old one did not,
+	/// whether or not their definition changed too.
+	pub migrated: Vec<CatalogEntity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -556,6 +571,7 @@ pub fn build_catalog_snapshot(
 	files: &[SchemaFile],
 	allow_all_statements: bool,
 ) -> Result<CatalogSnapshot> {
+	crate::migrate::check_files(files)?;
 	let mut entities = BTreeSet::new();
 	let mut operations = Vec::new();
 	for file in files {
@@ -600,6 +616,10 @@ pub fn parse_schema_statements(
 		if stmt.is_word(src, 0, "LET") {
 			continue;
 		}
+		// A named migration of a table's records changes no definition.
+		if crate::migrate::is_table_migration(stmt, src) {
+			continue;
+		}
 		if !stmt.is_word(src, 0, "DEFINE") {
 			if allow_all_statements {
 				operations.push(Operation {
@@ -632,7 +652,17 @@ sync runs inside an already-selected namespace/database. Provision these out-of-
 		};
 		entity.source_path.clone_from(&file.path);
 		entity.file_hash.clone_from(&file.hash);
-		entity.statement_hash = sha256_hex(normalize_statement(normalized).as_bytes());
+		let migration = crate::migrate::find(stmt, src).map_err(|reason| {
+			anyhow!("schema file '{}', line {}: {reason}", file.path, stmt.line)
+		})?;
+		entity.statement_hash = match &migration {
+			Some(migration) => {
+				let without = crate::migrate::stripped_without(stmt, src, Some(&migration.cut));
+				sha256_hex(normalize_statement(&without).as_bytes())
+			}
+			None => sha256_hex(normalize_statement(normalized).as_bytes()),
+		};
+		entity.migration = migration.map(|migration| migration.name);
 		entities.push(entity);
 	}
 	Ok((entities, operations))
@@ -743,6 +773,11 @@ pub fn diff_catalog(old: &CatalogSnapshot, new: &CatalogSnapshot) -> CatalogDiff
 	let mut diff = CatalogDiff::default();
 
 	for (key, new_entity) in &new_map {
+		if let (Some(old_entity), Some(name)) = (old_map.get(key), &new_entity.migration)
+			&& old_entity.migration.as_ref() != Some(name)
+		{
+			diff.migrated.push(new_entity.clone());
+		}
 		match old_map.get(key) {
 			None => diff.added.push(new_entity.clone()),
 			Some(old_entity) if old_entity.statement_hash != new_entity.statement_hash => {
@@ -764,6 +799,7 @@ pub fn diff_catalog(old: &CatalogSnapshot, new: &CatalogSnapshot) -> CatalogDiff
 	diff.added.sort();
 	diff.removed.sort();
 	diff.modified.sort_by(|a, b| a.old.cmp(&b.old));
+	diff.migrated.sort();
 	diff
 }
 
@@ -823,7 +859,12 @@ Use a manual migration or upgrade server support.",
 			EntityKind::Model => format!("REMOVE MODEL IF EXISTS {};", entity.name),
 			EntityKind::Sequence => format!("REMOVE SEQUENCE IF EXISTS {};", entity.name),
 			EntityKind::Config => format!("REMOVE CONFIG IF EXISTS {};", entity.name),
+			// 4.0 takes either keyword; use the one the name was defined under.
+			EntityKind::Module if entity.name.starts_with("ext::") => {
+				format!("REMOVE EXTENSION IF EXISTS {};", entity.name)
+			}
 			EntityKind::Module => format!("REMOVE MODULE IF EXISTS {};", entity.name),
+			EntityKind::Type => format!("REMOVE TYPE IF EXISTS {};", entity.name),
 			// Unknown kinds from foreign/newer state: skip rather than fail the prune batch.
 			EntityKind::Other(_) => continue,
 		};
@@ -854,8 +895,10 @@ fn removal_sort_key(entity: &EntityKey) -> (usize, Option<String>, String, Strin
 		EntityKind::Module => 11,
 		EntityKind::Sequence => 12,
 		EntityKind::Config => 13,
-		EntityKind::Table => 14,
-		EntityKind::Other(_) => 15,
+		// Fields name types, so types go after fields.
+		EntityKind::Type => 14,
+		EntityKind::Table => 15,
+		EntityKind::Other(_) => 16,
 	};
 	(weight, entity.scope.clone(), entity.kind.to_string(), entity.name.clone())
 }
@@ -1235,7 +1278,8 @@ fn parse_define_entity(stmt: &crate::surql_scan::Stmt, src: &str) -> Option<Cata
 		| EntityKind::Model
 		| EntityKind::Sequence
 		| EntityKind::Config
-		| EntityKind::Module => (None, ident_at(stmt, src, idx)?),
+		| EntityKind::Module
+		| EntityKind::Type => (None, ident_at(stmt, src, idx)?),
 		EntityKind::Access | EntityKind::User => {
 			let name = ident_at(stmt, src, idx)?;
 			let scope = find_word(stmt, src, idx + 1, "ON")
@@ -1252,19 +1296,150 @@ fn parse_define_entity(stmt: &crate::surql_scan::Stmt, src: &str) -> Option<Cata
 		source_path: String::new(),
 		statement_hash: String::new(),
 		file_hash: String::new(),
+		migration: None,
 	})
+}
+
+/// A field definition as `rollout plan` compares it with a removed field.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FieldUnderName {
+	/// The catalog's `statement_hash` the definition would have if the field
+	/// were named the other name instead.
+	pub statement_hash: String,
+	/// A clause that keeps an `UPDATE` from copying values into the field as
+	/// they were: `READONLY`, `VALUE` or `COMPUTED`.
+	pub uncopyable: Option<&'static str>,
+}
+
+/// How the `DEFINE FIELD` for `name` on `table` in `file` reads under the name
+/// `as_name`: its hash, computed exactly as the catalog computes it, with only
+/// the name written differently.
+///
+/// Comparing that hash with a removed field's recorded hash says whether the
+/// two definitions are the same apart from the name, without needing the
+/// removed field's SQL, which the catalog does not keep. `None` when the file
+/// does not define the field.
+pub(crate) fn field_under_name(
+	file: &SchemaFile,
+	table: &str,
+	name: &str,
+	as_name: &str,
+) -> Result<Option<FieldUnderName>> {
+	let src = file.sql.as_str();
+	let statements = crate::surql_scan::scan(src)
+		.map_err(|err| anyhow!("schema file '{}': {err}", file.path))?;
+	for stmt in &statements {
+		let Some(entity) = parse_define_entity(stmt, src) else {
+			continue;
+		};
+		if entity.kind != EntityKind::Field
+			|| entity.scope.as_deref() != Some(table)
+			|| entity.name != name
+		{
+			continue;
+		}
+		let Some(head) = define_head(stmt, src) else {
+			continue;
+		};
+		let end = glued_end(stmt, src, head.name_index);
+		let name_span = stmt.tokens[head.name_index].span.start..stmt.tokens[end - 1].span.end;
+		let renamed = SchemaFile {
+			path: file.path.clone(),
+			sql: format!("{}{as_name}{}", &src[..name_span.start], &src[name_span.end..]),
+			hash: file.hash.clone(),
+		};
+		let (entities, _) = parse_schema_statements(&renamed, true)?;
+		let Some(hash) = entities
+			.into_iter()
+			.find(|e| {
+				e.kind == EntityKind::Field
+					&& e.scope.as_deref() == Some(table)
+					&& e.name == as_name
+			})
+			.map(|e| e.statement_hash)
+		else {
+			return Ok(None);
+		};
+		// Clauses come after `ON [TABLE] <table>`, so a field or table that is
+		// itself called `value` is not mistaken for one.
+		let after_table = find_word(stmt, src, end, "ON")
+			.map(|on| on + 1 + usize::from(stmt.is_word(src, on + 1, "TABLE")) + 1)
+			.unwrap_or(stmt.tokens.len());
+		let uncopyable = (after_table..stmt.tokens.len())
+			.filter(|&i| stmt.tokens[i].depth == stmt.tokens[0].depth)
+			.find_map(|i| {
+				["READONLY", "VALUE", "COMPUTED"]
+					.into_iter()
+					.find(|word| stmt.is_word(src, i, word))
+			});
+		return Ok(Some(FieldUnderName {
+			statement_hash: hash,
+			uncopyable,
+		}));
+	}
+	Ok(None)
+}
+
+/// Whether `files` define `table` as `SCHEMAFULL`: at least one `DEFINE TABLE`
+/// for it, each with the `SCHEMAFULL` clause. `false` when no file defines the
+/// table, since SurrealDB then creates it schemaless.
+pub(crate) fn table_is_schemafull(files: &[SchemaFile], table: &str) -> Result<bool> {
+	let mut defined = false;
+	for file in files {
+		let src = file.sql.as_str();
+		let statements = crate::surql_scan::scan(src)
+			.map_err(|err| anyhow!("schema file '{}': {err}", file.path))?;
+		for stmt in &statements {
+			let Some(entity) = parse_define_entity(stmt, src) else {
+				continue;
+			};
+			if entity.kind != EntityKind::Table || entity.name != table {
+				continue;
+			}
+			let Some(head) = define_head(stmt, src) else {
+				continue;
+			};
+			let end = glued_end(stmt, src, head.name_index);
+			// Up to a view's `AS SELECT` or the `PERMISSIONS` expressions, where a
+			// word is not the table's own clause.
+			let schemafull = (end..stmt.tokens.len())
+				.filter(|&i| stmt.tokens[i].depth == stmt.tokens[0].depth)
+				.take_while(|&i| {
+					!stmt.is_word(src, i, "AS") && !stmt.is_word(src, i, "PERMISSIONS")
+				})
+				.any(|i| stmt.is_word(src, i, "SCHEMAFULL") || stmt.is_word(src, i, "SCHEMAFUL"));
+			if !schemafull {
+				return Ok(false);
+			}
+			defined = true;
+		}
+	}
+	Ok(defined)
 }
 
 /// The identifier starting at token `idx`: that token plus every token written
 /// directly against it, so `a.b[*]`, `fn::greet` and `ml::model<1.0.0>` come back
 /// whole. It stops at whitespace and at `( , ; { } )`, which is where the old
 /// whitespace split and its trimming used to cut a name.
-fn ident_at(stmt: &crate::surql_scan::Stmt, src: &str, idx: usize) -> Option<String> {
+pub(crate) fn ident_at(stmt: &crate::surql_scan::Stmt, src: &str, idx: usize) -> Option<String> {
+	let first = stmt.tokens.get(idx)?;
+	let end = glued_end(stmt, src, idx);
+	if end == idx {
+		return None;
+	}
+	Some(src[first.span.start..stmt.tokens[end - 1].span.end].to_string())
+}
+
+/// The index of the first token after the identifier [`ident_at`] reads at
+/// `idx`, or `idx` itself when there is none there.
+pub(crate) fn glued_end(stmt: &crate::surql_scan::Stmt, src: &str, idx: usize) -> usize {
 	let is_stop =
 		|i: usize| matches!(stmt.tok_text(src, i), Some("(" | ")" | "," | ";" | "{" | "}"));
-	let first = stmt.tokens.get(idx)?;
+	let Some(first) = stmt.tokens.get(idx) else {
+		return idx;
+	};
 	if is_stop(idx) {
-		return None;
+		return idx;
 	}
 	let mut end = first.span.end;
 	let mut next = idx + 1;
@@ -1275,7 +1450,7 @@ fn ident_at(stmt: &crate::surql_scan::Stmt, src: &str, idx: usize) -> Option<Str
 		end = tok.span.end;
 		next += 1;
 	}
-	Some(src[first.span.start..end].to_string())
+	next
 }
 
 fn find_word(stmt: &crate::surql_scan::Stmt, src: &str, start: usize, word: &str) -> Option<usize> {
@@ -1501,6 +1676,7 @@ pub(crate) mod legacy {
 			source_path: String::new(),
 			statement_hash: String::new(),
 			file_hash: String::new(),
+			migration: None,
 		})
 	}
 
@@ -1647,6 +1823,7 @@ mod tests {
 			source_path: "database/schema/root.surql".to_string(),
 			statement_hash: sha256_hex("DEFINE TABLE OVERWRITE person SCHEMAFULL".as_bytes()),
 			file_hash: "x".to_string(),
+			migration: None,
 		}));
 		assert!(catalog.entities.iter().any(|entity| {
 			entity.kind == EntityKind::Field
@@ -2309,6 +2486,7 @@ mod tests {
 				source_path: "database/schema/a.surql".to_string(),
 				statement_hash: "a".to_string(),
 				file_hash: "file-a".to_string(),
+				migration: None,
 			}],
 			operations: Vec::new(),
 		};
@@ -2321,6 +2499,7 @@ mod tests {
 				source_path: "database/schema/a.surql".to_string(),
 				statement_hash: "b".to_string(),
 				file_hash: "file-b".to_string(),
+				migration: None,
 			}],
 			operations: Vec::new(),
 		};
@@ -2653,6 +2832,7 @@ mod tests {
 				source_path: "database/schema/a.surql".to_string(),
 				statement_hash: ine_hash,
 				file_hash: "f1".to_string(),
+				migration: None,
 			}],
 			operations: Vec::new(),
 		};
@@ -2665,6 +2845,7 @@ mod tests {
 				source_path: "database/schema/a.surql".to_string(),
 				statement_hash: ow_hash,
 				file_hash: "f2".to_string(),
+				migration: None,
 			}],
 			operations: Vec::new(),
 		};
@@ -2900,6 +3081,9 @@ mod tests {
 			})
 			.filter_map(Result::ok)
 			.filter(|entry| entry.path().extension().is_some_and(|ext| ext == "surql"))
+			// Fixtures written to be refused, such as the content mapper's
+			// `rejects/`, which holds an unterminated string on purpose.
+			.filter(|entry| !entry.path().components().any(|c| c.as_os_str() == "rejects"))
 			.map(|entry| {
 				let path = entry.path().strip_prefix(&root).unwrap().display().to_string();
 				(path, fs::read_to_string(entry.path()).unwrap())
@@ -3023,27 +3207,58 @@ DEFINE ACCESS acc ON DATABASE TYPE RECORD
 		out.join("\n")
 	}
 
+	/// The files a corpus file builds on: the earlier files of its directory, for a typegen
+	/// corpus `schema/` file. SurrealDB 4.0 refuses a nested field whose parent is not
+	/// declared, so `05_nested.surql` needs the tables and fields before it.
+	fn corpus_prior(path: &str, all: &[(String, String)]) -> String {
+		let Some((dir, _)) =
+			path.rsplit_once('/').filter(|(dir, _)| dir.ends_with("typegen_corpus/schema"))
+		else {
+			return String::new();
+		};
+		all.iter()
+			.filter(|(other, _)| {
+				other.rsplit_once('/').is_some_and(|(d, _)| d == dir) && other.as_str() < path
+			})
+			.map(|(_, sql)| format!("{sql}\n"))
+			.collect()
+	}
+
 	/// SurrealDB is the oracle. For each file: its own statement count matches
 	/// ours, applying our statements one at a time defines exactly what applying
 	/// the file does, and the prepared form applies twice without error and
 	/// defines the same schema again.
 	#[tokio::test]
 	async fn splitting_and_preparing_agree_with_surrealdb() {
-		let mut corpus: Vec<(String, String)> = repo_corpus()
-			.into_iter()
+		let repo = repo_corpus();
+		let mut corpus: Vec<(String, String, String)> = repo
+			.iter()
 			.filter(|(path, _)| {
 				path.contains("/schema/")
 					|| path.contains("embed_schema")
 					|| path.contains("embed_modules")
 			})
+			.map(|(path, sql)| (path.clone(), sql.clone(), corpus_prior(path, &repo)))
 			.collect();
-		corpus.push(("tricky".to_string(), TRICKY_SCHEMA.to_string()));
-		corpus.push(("crlf".to_string(), TRICKY_SCHEMA.replace('\n', "\r\n")));
-		for (path, sql) in corpus {
+		corpus.push(("tricky".to_string(), TRICKY_SCHEMA.to_string(), String::new()));
+		corpus.push(("crlf".to_string(), TRICKY_SCHEMA.replace('\n', "\r\n"), String::new()));
+		for (path, sql, prior) in corpus {
 			let statements =
 				crate::surql_scan::scan(&sql).unwrap_or_else(|err| panic!("{path}: {err}"));
+			let with_prior = |db: surrealdb::Surreal<surrealdb::engine::any::Any>| {
+				let prior = prior.clone();
+				let path = path.clone();
+				async move {
+					if !prior.is_empty() {
+						db.query(prior.as_str()).await.and_then(|r| r.check()).unwrap_or_else(
+							|err| panic!("{path}: applying its prior files: {err}"),
+						);
+					}
+					db
+				}
+			};
 
-			let whole = mem_db().await;
+			let whole = with_prior(mem_db().await).await;
 			let response =
 				whole.query(sql.as_str()).await.unwrap_or_else(|err| panic!("{path}: {err}"));
 			assert_eq!(
@@ -3053,7 +3268,7 @@ DEFINE ACCESS acc ON DATABASE TYPE RECORD
 			);
 			response.check().unwrap_or_else(|err| panic!("{path}: {err}"));
 
-			let split = mem_db().await;
+			let split = with_prior(mem_db().await).await;
 			for stmt in &statements {
 				split.query(stmt.text(&sql)).await.and_then(|r| r.check()).unwrap_or_else(|err| {
 					panic!("{path} line {}: {err}\n{}", stmt.line, stmt.text(&sql))
@@ -3062,7 +3277,7 @@ DEFINE ACCESS acc ON DATABASE TYPE RECORD
 
 			let prepared = prepare_schema_sql(&sql).unwrap();
 			assert_eq!(prepared.statements, statements.len());
-			let reapplied = mem_db().await;
+			let reapplied = with_prior(mem_db().await).await;
 			for round in 0..2 {
 				reapplied
 					.query(prepared.sql.as_str())
@@ -3343,6 +3558,7 @@ DEFINE ACCESS acc ON DATABASE TYPE RECORD
 			source_path: "schema/q.surql".to_string(),
 			statement_hash: "h".to_string(),
 			file_hash: "f".to_string(),
+			migration: None,
 		}
 	}
 
